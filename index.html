@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>听风 v5 · 单源声韵诊断与修改台</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/pinyin-pro@3.18.2/dist/index.js"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <script src="./aishell_hc3_bundle.js" onerror="window.__BUNDLE_MISSING__=true"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Serif+SC:wght@600;700&display=swap');
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background-color: #F7F6F2;
+      color: #18181B;
+    }
+    .serif-title { font-family: 'Noto Serif SC', "Songti SC", serif; }
+
+    /* Highlight spans */
+    .hl-span {
+      border-radius: 4px;
+      padding: 1px 2px;
+      margin: 0 1px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      box-decoration-break: clone;
+      -webkit-box-decoration-break: clone;
+    }
+    .hl-span:hover { filter: brightness(0.93); box-shadow: 0 0 0 2px rgba(24,24,27,0.16); }
+    .hl-span.hl-active { box-shadow: 0 0 0 2px #18181B; font-weight: 600; }
+    .hl-span.hl-ignored { opacity: 0.35; text-decoration: line-through; background: transparent !important; border-bottom-style: dotted !important; }
+    .hl-span.hl-soft { background: transparent !important; border-bottom-style: dotted !important; border-bottom-width: 1.5px !important; }
+
+    .hl-TONE3_JAM { background: rgba(147,51,234,0.14); border-bottom: 2px solid #9333EA; }
+    .hl-TONE4_BOMB { background: rgba(225,29,72,0.13); border-bottom: 2px solid #E11D48; }
+    .hl-TONGUE_TWISTER { background: rgba(234,88,12,0.15); border-bottom: 2px wavy #EA580C; }
+    .hl-RHYME_NASAL { background: rgba(202,138,4,0.15); border-bottom: 2px dotted #CA8A04; }
+    .hl-BREATH_LONG { background: rgba(2,132,199,0.12); border-bottom: 2px dashed #0284C7; }
+    .hl-HEAVY_COMPOUND { background: rgba(5,150,105,0.12); border-bottom: 2px dashed #059669; }
+    .hl-DE_NOMINAL { background: rgba(13,148,136,0.13); border-bottom: 2px dashed #0D9488; }
+    .hl-TROCHAIC_DEFICIT { background: rgba(217,119,6,0.12); border-bottom: 2px dotted #B45309; }
+    .hl-HETEROTONE_SYL { background: rgba(192,38,211,0.15); border-bottom: 2px double #A21CAF; }
+    .hl-UID_FLAT { background: rgba(14,116,144,0.11); border-bottom: 2px dotted #0E7490; }
+    .hl-FINAL_TONE_REP { background: rgba(99,102,241,0.15); border-bottom: 2px solid #4338CA; }
+    .hl-METRONOME { background: rgba(79,70,229,0.11); border-bottom: 2px solid #4F46E5; }
+    .hl-AI_CLICHE { background: rgba(190,18,60,0.11); border-bottom: 2px double #BE123C; }
+    .hl-LEFT_BRANCH_MODIFIER { background: rgba(13,148,136,0.16); border-bottom: 2px solid #0F766E; }
+    .hl-MACRO_LONG_SUFFOCATION { background: rgba(3,105,161,0.14); border-bottom: 2px solid #0369A1; }
+    .hl-TONAL_MONOTONY { background: rgba(124,58,237,0.12); border-bottom: 2px dotted #7C3AED; }
+    .hl-ASSONANCE_IPA_CLUSTER { background: rgba(217,119,6,0.14); border-bottom: 2px wavy #D97706; }
+    .hl-MODIFIER_ECHO { background: rgba(180,83,9,0.12); border-bottom: 2px dashed #B45309; }
+
+    /* Diff highlighting */
+    .diff-del { background: #FFE4E6; color: #9F1239; text-decoration: line-through; padding: 0 2px; border-radius: 3px; }
+    .diff-ins { background: #DCFCE7; color: #166534; font-weight: 600; padding: 0 2px; border-radius: 3px; }
+
+    /* Compact Foot Tree (in Details tab) */
+    .pw-foot { display: inline-flex; flex-direction: column; align-items: center; border: 1px solid #E4E4E7; background: #FFF; border-radius: 8px; padding: 2px 3px 3px; margin: 2px; }
+    .pw-foot.pw-trochee { border-color: #86EFAC; background: #F0FDF4; }
+    .pw-foot.pw-safe2 { border-color: #93C5FD; background: #EFF6FF; }
+    .pw-foot.pw-rclash { border-color: #D8B4FE; background: #FAF5FF; }
+    .pw-foot.pw-locked { border-color: #FCD34D; background: #FFFBEB; }
+    .pw-tag { font-size: 9px; color: #71717A; font-family: monospace; }
+    .char-cell { display: inline-flex; flex-direction: column; align-items: center; padding: 2px 3px; min-width: 2rem; border-radius: 5px; cursor: pointer; }
+    .char-cell:hover { background: #F1F0EC; }
+    .char-cell.char-overridden { box-shadow: inset 0 0 0 1px #D97706; background: #FFFBEB; }
+    .char-py { font-size: 10px; color: #71717A; font-family: monospace; }
+    .char-hz { font-size: 15px; font-weight: 500; }
+    .char-pz { font-size: 9px; margin-top: 2px; padding: 1px 4px; border-radius: 3px; font-weight: 600; }
+    .pz-ping { background: #E0F2FE; color: #0369A1; }
+    .pz-ze3 { background: #F3E8FF; color: #7E22CE; }
+    .pz-ze4 { background: #FFE4E6; color: #BE123C; }
+    .pz-light { background: #DCFCE7; color: #15803D; }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: #D4D4D8; border-radius: 9999px; }
+  </style>
+</head>
+<body class="min-h-screen antialiased selection:bg-amber-200">
+
+  <!-- Minimal Top Header -->
+  <header class="sticky top-0 z-30 border-b border-zinc-200/80 bg-[#F7F6F2]/95 backdrop-blur">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+      <div class="flex items-center gap-2.5">
+        <div class="w-8 h-8 rounded-lg bg-zinc-900 text-amber-50 flex items-center justify-center shrink-0">
+          <i data-lucide="feather" class="w-4 h-4"></i>
+        </div>
+        <div class="flex items-baseline gap-2.5 flex-wrap">
+          <h1 class="text-base sm:text-lg font-bold text-zinc-900 serif-title">听风 v5</h1>
+          <span class="text-xs text-zinc-500">单源声韵体检 · 结果 → 诊断 → 怎么修</span>
+          <span id="lexiconStatusBadge" class="hidden sm:inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+            全量词库就绪
+          </span>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 flex-wrap">
+        <!-- 3 Genre Modes -->
+        <div class="flex items-center bg-white border border-zinc-200 rounded-lg p-0.5">
+          <button type="button" data-mode="novel" class="mode-btn px-2.5 py-1 text-xs font-medium rounded-md bg-zinc-900 text-white transition">小说/叙事</button>
+          <button type="button" data-mode="speech" class="mode-btn px-2.5 py-1 text-xs font-medium rounded-md text-zinc-600 hover:text-zinc-900 transition">口播/演讲</button>
+          <button type="button" data-mode="essay" class="mode-btn px-2.5 py-1 text-xs font-medium rounded-md text-zinc-600 hover:text-zinc-900 transition">评论/文章</button>
+        </div>
+
+        <button type="button" id="toggleConfigBtn" class="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 transition">
+          <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5"></i>
+          <span>偏好设置</span>
+        </button>
+
+        <button type="button" id="openRerankBtn" class="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-zinc-900 text-white hover:bg-zinc-800 transition">
+          <i data-lucide="sparkles" class="w-3.5 h-3.5 text-amber-400"></i>
+          <span>一键改写 &amp; 对比</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Unified Collapsible Preferences Drawer (Hidden by Default) -->
+    <div id="configDrawer" class="hidden border-t border-zinc-200 bg-white">
+      <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+        <div class="space-y-1.5">
+          <label for="dialectModeSelect" class="font-semibold text-zinc-800 block">口音与语风习惯</label>
+          <select id="dialectModeSelect" class="w-full rounded-lg border border-zinc-300 px-2.5 py-1.5 bg-white text-zinc-800">
+            <option value="broadcast">标准普通话（查平翘舌 / 前后鼻）</option>
+            <option value="southern">南方口音宽容（免平翘前后鼻，改查 n↔l / f↔h）</option>
+            <option value="silent">纯书面默读（不查绕口，只看节奏与气口）</option>
+          </select>
+          <label class="inline-flex items-center gap-1.5 pt-1 cursor-pointer">
+            <input type="checkbox" id="chkSouthernProse" class="rounded accent-zinc-900" />
+            <span class="text-zinc-700">南方/港台/雅言保护（不强求京味轻声）</span>
+          </label>
+        </div>
+
+        <div class="space-y-1.5">
+          <label for="lockedTermsInput" class="font-semibold text-zinc-800 block">专名/术语白名单（不报拗口、改写锁定）</label>
+          <input id="lockedTermsInput" type="text" value="客户端, 服务器, 计算机, 电子邮件, 人工智能, 量子计算, 独角兽" class="w-full rounded-lg border border-zinc-300 px-2.5 py-1.5 text-xs" />
+          <div class="flex items-center justify-between pt-1">
+            <span>单句最长字数红线</span>
+            <span id="breathVal" class="font-bold text-zinc-900">18 字</span>
+          </div>
+          <input id="breathSlider" type="range" min="14" max="30" step="1" value="18" class="w-full accent-zinc-900 cursor-pointer" />
+        </div>
+
+        <div class="space-y-1.5">
+          <span class="font-semibold text-zinc-800 block">检测开关</span>
+          <label class="flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" id="chkMergeEnum" checked class="rounded accent-zinc-900" />
+            <span>合并顿号并列（A、B、C 不拆短句）</span>
+          </label>
+          <label class="flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" id="chkShrinkage" checked class="rounded accent-zinc-900" />
+            <span>短文本防误报收缩</span>
+          </label>
+          <label class="flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" id="chkHeavyCompound" checked class="rounded accent-zinc-900" />
+            <span>提示超长复合名词堆叠（≥7字）</span>
+          </label>
+          <label class="flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" id="chkMetronome" checked class="rounded accent-zinc-900" />
+            <span>提示连续等长句排比</span>
+          </label>
+          <label class="flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" id="chkCliche" class="rounded accent-zinc-900" />
+            <span>同时查高频 AI 套话（如“底层逻辑/赋能”）</span>
+          </label>
+        </div>
+
+        <div class="space-y-1.5">
+          <span class="font-semibold text-zinc-800 block">高级（可选 API / 阈值 / 词库）</span>
+          <div class="flex gap-1.5">
+            <input id="geminiKeyInput" type="password" placeholder="Gemini API Key (选填，仅当前会话)" class="flex-1 rounded border border-zinc-300 px-2 py-1 font-mono text-xs" />
+            <select id="geminiModelSelect" class="rounded border border-zinc-300 px-1.5 py-1 bg-white">
+              <option value="gemini-2.5-flash">2.5-flash</option>
+              <option value="gemini-2.5-pro">2.5-pro</option>
+            </select>
+          </div>
+          <div class="flex items-center justify-between text-[11px] text-zinc-500 pt-0.5">
+            <span>连四声阈值 / 单句“的”阈值</span>
+            <span id="t4DeVal" class="font-bold text-zinc-800">4字 / 3个</span>
+          </div>
+          <div class="flex gap-2">
+            <input id="tone4Slider" type="range" min="3" max="6" step="1" value="4" class="w-1/2 accent-zinc-900" />
+            <input id="deSlider" type="range" min="2" max="5" step="1" value="3" class="w-1/2 accent-zinc-900" />
+          </div>
+          <div class="flex items-center justify-between pt-1">
+            <button type="button" id="resetConfigBtn" class="text-[11px] text-amber-700 hover:underline">恢复默认设置</button>
+            <div class="flex items-center gap-2">
+              <label class="cursor-pointer text-[11px] text-zinc-500 hover:text-zinc-900">
+                导入θ参数
+                <input id="thetaFileInput" type="file" accept=".json" class="hidden" />
+              </label>
+              <button type="button" id="resetThetaBtn" class="text-[11px] text-zinc-500 hover:text-zinc-900">重置θ</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main 2-Column Workspace: Left = Text, Right = Result -> Diagnosis -> Fix -->
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-4">
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+
+      <!-- LEFT COLUMN (5/12): Clean Text Input & Paragraph Switcher -->
+      <section class="lg:col-span-5 space-y-3 lg:sticky lg:top-16">
+        <div class="bg-white rounded-2xl border border-zinc-200/90 shadow-2xs overflow-hidden">
+          <div class="px-4 py-2.5 border-b border-zinc-100 flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-bold text-zinc-900">待检文本</span>
+              <span id="textStats" class="text-xs text-zinc-400 font-mono">0 字</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <select id="sampleSelect" aria-label="载入示例文本" class="text-xs rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-zinc-700 hover:bg-zinc-100 cursor-pointer">
+                <option value="">载入示例…</option>
+                <option value="deepseek_2026">AI长句例（DeepSeek）</option>
+                <option value="hc3_ai">AI说明文（ChatGPT）</option>
+                <option value="hc3_human">真人说明文（对照）</option>
+                <option value="southern_prose">自然散文（对照）</option>
+                <option value="aishell_speech">短播音稿（测防误报）</option>
+              </select>
+              <button type="button" id="clearBtn" class="text-xs text-zinc-500 hover:text-zinc-900 px-2 py-1 rounded-lg hover:bg-zinc-100 transition">清空</button>
+            </div>
+          </div>
+
+          <div class="p-3.5 space-y-3">
+            <textarea
+              id="editorInput"
+              rows="16"
+              placeholder="直接粘贴你要检查的小说段落、演讲稿或文章……右侧实时给出「结果 → 问题诊断 → 怎么修」。"
+              class="w-full rounded-xl border border-zinc-200 bg-[#FAF9F6] p-3.5 text-sm leading-relaxed text-zinc-900 focus:outline-none focus:ring-2 focus:ring-zinc-900/15 focus:border-zinc-900 resize-y"
+            ></textarea>
+
+            <!-- Paragraph Heatmap Bar (compact, only shows action buttons when multi-paragraph or focused) -->
+            <div id="paraHeatmapWrap" class="space-y-1.5 pt-1 border-t border-zinc-100">
+              <div class="flex items-center justify-between gap-2 text-[11px]">
+                <span class="font-medium text-zinc-600">段落定位 <span id="paraScopeLabel" class="text-zinc-400">(当前：全文)</span></span>
+                <div class="flex items-center gap-1.5">
+                  <button type="button" id="paraRewriteBtn" class="hidden px-2 py-0.5 rounded-md bg-amber-600 text-white font-semibold hover:bg-amber-700 transition">✨ 只改这一段</button>
+                  <button type="button" id="paraShowAllBtn" class="hidden px-2 py-0.5 rounded-md border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-50 transition">看全文</button>
+                  <button type="button" id="restoreIgnoredBtn" class="hidden text-amber-700 hover:underline">恢复已忽略项</button>
+                </div>
+              </div>
+              <div id="paraHeatmapBar" class="flex flex-wrap gap-1.5"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN (7/12): ① Result -> ② Diagnosis -> ③ How to Fix -->
+      <section class="lg:col-span-7 space-y-4">
+
+        <!-- ① RESULT: One-Glance Verdict Card -->
+        <div class="bg-white rounded-2xl border border-zinc-200/90 shadow-2xs p-4 sm:p-5 space-y-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-5 flex-wrap">
+              <!-- Fluency Score -->
+              <div>
+                <div class="flex items-center gap-1.5">
+                  <span class="text-xs font-medium text-zinc-500">读着顺不顺</span>
+                  <span id="fluencyBadge" class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">--</span>
+                </div>
+                <div class="mt-0.5 flex items-baseline gap-1">
+                  <span id="fluencyScore" class="text-3xl font-bold tracking-tight text-zinc-900">--</span>
+                  <span class="text-xs text-zinc-400">/100</span>
+                </div>
+              </div>
+
+              <div class="h-10 w-px bg-zinc-200 hidden sm:block"></div>
+
+              <!-- AI Rhythm Score -->
+              <div>
+                <div class="flex items-center gap-1.5">
+                  <span class="text-xs font-medium text-zinc-500">AI节律感</span>
+                  <span id="aiRiskBadge" class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800">--</span>
+                </div>
+                <div class="mt-0.5 flex items-baseline gap-1.5">
+                  <span id="aiRiskScore" class="text-3xl font-bold tracking-tight text-zinc-900">--</span>
+                  <span id="aiCiText" class="text-xs font-mono text-amber-700"></span>
+                </div>
+              </div>
+
+              <div class="h-10 w-px bg-zinc-200 hidden sm:block"></div>
+
+              <!-- Key Quick Metrics -->
+              <div class="text-xs text-zinc-600 space-y-0.5">
+                <div>待修问题：<strong id="issueCountBadge" class="text-zinc-900">0</strong> 处</div>
+                <div id="quickStatLine" class="text-[11px] text-zinc-500">句均 -- 字 · 最长 -- 字</div>
+              </div>
+            </div>
+
+            <!-- Direct Action Buttons -->
+            <div class="flex items-center gap-2 flex-wrap">
+              <button type="button" id="copyFixPromptBtn" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-amber-600 text-white hover:bg-amber-700 transition">
+                <i data-lucide="copy" class="w-3.5 h-3.5"></i>
+                <span>复制给AI修改的指令</span>
+              </button>
+              <button type="button" id="copyReportBtn" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 transition">
+                <span>复制修改清单</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- One-sentence Plain-Language Verdict -->
+          <div id="verdictSummaryBox" class="rounded-xl bg-[#FAF9F6] border border-zinc-200/80 px-3.5 py-2.5 text-xs text-zinc-800 leading-relaxed">
+            <span class="font-bold text-zinc-900">总评：</span>
+            <span id="verdictSummaryText">等待输入文本…</span>
+          </div>
+        </div>
+
+        <!-- ② DIAGNOSIS & ③ HOW TO FIX -->
+        <div class="bg-white rounded-2xl border border-zinc-200/90 shadow-2xs overflow-hidden">
+          <!-- Clean 3-Tab Header -->
+          <div class="px-4 py-2.5 border-b border-zinc-200 flex flex-wrap items-center justify-between gap-2 bg-[#FAF9F6]">
+            <div class="flex items-center gap-1 bg-zinc-200/70 p-1 rounded-lg">
+              <button type="button" data-tab="action" class="view-tab px-3 py-1.5 rounded-md text-xs font-semibold bg-white text-zinc-900 shadow-2xs transition">
+                🎯 诊断与怎么修
+              </button>
+              <button type="button" data-tab="highlight" class="view-tab px-3 py-1.5 rounded-md text-xs font-semibold text-zinc-600 hover:text-zinc-900 transition">
+                🖍️ 原文标色定位
+              </button>
+              <button type="button" data-tab="details" class="view-tab px-3 py-1.5 rounded-md text-xs font-semibold text-zinc-600 hover:text-zinc-900 transition">
+                🔬 音调纠音与明细
+              </button>
+            </div>
+            <div id="filterPills" class="flex flex-wrap items-center gap-1"></div>
+          </div>
+
+          <!-- TAB 1 (DEFAULT): Direct Actionable Diagnosis -> Fix Cards -->
+          <div id="panelAction" class="p-4 space-y-3 max-h-[680px] overflow-y-auto">
+            <div id="prescriptionContainer" class="space-y-2.5"></div>
+          </div>
+
+          <!-- TAB 2: Highlighted Full Text + Active Fix Card -->
+          <div id="panelHighlight" class="hidden p-4 space-y-3.5">
+            <div id="inspectorCard" class="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 text-xs space-y-1.5">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <span id="inspectorTitle" class="font-bold text-amber-950 text-sm">点击下方划线片段，查看原因和改法</span>
+                <button type="button" id="ignoreIssueBtn" class="hidden px-2.5 py-1 rounded-md bg-white border border-amber-300 text-amber-900 text-[11px] font-medium hover:bg-amber-100 transition">有意这样写(忽略)</button>
+              </div>
+              <p id="inspectorReason" class="text-zinc-700 leading-relaxed"></p>
+              <p id="inspectorFix" class="text-emerald-800 font-semibold"></p>
+            </div>
+            <div id="annotatedContainer" class="text-[15px] leading-[2.25] text-zinc-800 min-h-[260px] max-h-[540px] overflow-y-auto pr-1"></div>
+          </div>
+
+          <!-- TAB 3 (Power-User Details): Clickable Foot Tree for Pronunciation Override + Empirical Table -->
+          <div id="panelDetails" class="hidden p-4 space-y-4 max-h-[680px] overflow-y-auto">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-3 py-2">
+              <span class="text-zinc-600">如果某个多音字被误判，<strong>点击下方任意汉字</strong>即可手动改读音并重算：</span>
+              <button type="button" id="clearPronOverridesBtn" class="hidden text-amber-700 font-medium hover:underline">清除手动纠音(0)</button>
+            </div>
+
+            <!-- Inline Pronunciation Override Bar -->
+            <div id="pronOverrideBar" class="hidden rounded-xl border border-amber-300 bg-amber-50/80 p-3 text-xs space-y-2">
+              <div class="flex items-center justify-between flex-wrap gap-2">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span id="pronEditTitle" class="font-bold text-amber-950">手动纠音：--</span>
+                  <select id="pronEditScope" class="rounded border border-amber-300 bg-white px-2 py-1 text-xs text-zinc-800"></select>
+                </div>
+                <button type="button" id="pronEditCloseBtn" class="text-zinc-500 hover:text-zinc-900 px-1.5">✕</button>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <label class="inline-flex items-center gap-1">
+                  <span class="text-zinc-600">拼音:</span>
+                  <input id="pronEditPy" type="text" placeholder="如 chong" class="w-24 rounded border border-amber-300 bg-white px-2 py-1 font-mono text-xs" />
+                </label>
+                <div class="flex items-center gap-1 flex-wrap" id="pronToneBtns">
+                  <button type="button" data-tone="1" class="pron-tone-btn px-2 py-1 rounded border border-zinc-300 bg-white">1阴平</button>
+                  <button type="button" data-tone="2" class="pron-tone-btn px-2 py-1 rounded border border-zinc-300 bg-white">2阳平</button>
+                  <button type="button" data-tone="3" class="pron-tone-btn px-2 py-1 rounded border border-zinc-300 bg-white">3上声</button>
+                  <button type="button" data-tone="4" class="pron-tone-btn px-2 py-1 rounded border border-zinc-300 bg-white">4去声</button>
+                  <button type="button" data-tone="0" class="pron-tone-btn px-2 py-1 rounded border border-zinc-300 bg-white">轻声</button>
+                </div>
+                <button type="button" id="pronSaveBtn" class="px-3 py-1 rounded-lg bg-zinc-900 text-white font-semibold">保存并重算</button>
+                <button type="button" id="pronDeleteBtn" class="hidden px-2.5 py-1 rounded-lg border border-rose-300 bg-white text-rose-700">恢复原音</button>
+              </div>
+            </div>
+
+            <div id="matrixContainer" class="space-y-3"></div>
+
+            <!-- Compact Empirical Details -->
+            <details class="rounded-xl border border-zinc-200 bg-[#FAF9F6] p-3 text-xs">
+              <summary class="cursor-pointer font-semibold text-zinc-700 select-none">展开底层 12 维音系回归与自由谓词去声明细</summary>
+              <div class="mt-3 space-y-2.5">
+                <div class="flex justify-between flex-wrap gap-2 text-zinc-700">
+                  <span>去声占比（剥离锁定术语前后）：</span>
+                  <span id="freeT4Readout" class="font-mono font-semibold">--</span>
+                </div>
+                <div id="toneDistSummary" class="flex items-center gap-1.5 flex-wrap"></div>
+                <div class="overflow-x-auto border border-zinc-200 rounded-lg">
+                  <table class="w-full text-xs text-left">
+                    <thead class="bg-zinc-100 text-zinc-600">
+                      <tr>
+                        <th class="px-2.5 py-1.5">特征</th>
+                        <th class="px-2.5 py-1.5">当前值</th>
+                        <th class="px-2.5 py-1.5">真人配对基线</th>
+                        <th class="px-2.5 py-1.5">对 AI 概率贡献</th>
+                      </tr>
+                    </thead>
+                    <tbody id="empiricalZTable" class="divide-y divide-zinc-100 bg-white"></tbody>
+                  </table>
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Modal: ③ Rewrite, Verify & Red/Green Diff Replace -->
+  <div id="rerankModal" class="hidden fixed inset-0 z-50 bg-zinc-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-zinc-200 max-w-4xl w-full shadow-xl overflow-hidden flex flex-col max-h-[90vh]">
+      <div class="px-5 py-3.5 border-b border-zinc-100 flex items-center justify-between gap-2 flex-wrap">
+        <div class="flex items-center gap-2 flex-wrap">
+          <h3 class="text-sm font-bold text-zinc-900">③ 按目标文风改写 &amp; 验收对比</h3>
+          <span id="rerankScopeBadge" class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900">范围：全文</span>
+        </div>
+        <button type="button" id="closeRerankBtn" class="p-1 rounded-lg text-zinc-500 hover:bg-zinc-100">✕</button>
+      </div>
+
+      <div class="p-5 overflow-y-auto space-y-4 text-xs">
+        <div class="grid grid-cols-1 md:grid-cols-12 gap-3 bg-[#FAF9F6] border border-zinc-200 rounded-xl p-3.5 items-center">
+          <div class="md:col-span-7 space-y-1.5">
+            <label for="rewriteProfileSelect" class="font-bold text-zinc-800 block">选择改写力度与文风：</label>
+            <select id="rewriteProfileSelect" class="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-medium text-zinc-900">
+              <option value="surgical">① 最小微调（改动≤18% · 只修最拗口和顺拐的几处）</option>
+              <option value="formal">② 庄重评论/商业风（禁口语词 · 拆长定语和“进行/实现”）</option>
+              <option value="narrative" selected>③ 小说白描叙事风（长短句错落 · 动作具体自然）</option>
+              <option value="broadcast">④ 脱稿口播/演讲风（单句≤16字 · 零绕口好读）</option>
+              <option value="southern">⑤ 南方/港台/雅言风（零儿化 · 不强塞京味轻声）</option>
+            </select>
+            <p id="profileGuardDesc" class="text-[11px] text-zinc-500"></p>
+          </div>
+          <div class="md:col-span-5 flex flex-wrap justify-end gap-2">
+            <button type="button" id="copySinglePromptBtn" class="px-3 py-2 rounded-xl bg-amber-600 text-white font-semibold hover:bg-amber-700 transition">复制修改指令</button>
+            <button type="button" id="copyK5PromptBtn" class="px-3 py-2 rounded-xl border border-zinc-300 bg-white text-zinc-800 font-medium hover:bg-zinc-50 transition">复制 5 版本指令</button>
+            <button type="button" id="runGeminiK5Btn" class="px-3 py-2 rounded-xl bg-zinc-900 text-white font-semibold hover:bg-zinc-800 transition">Gemini 自动生成</button>
+          </div>
+        </div>
+
+        <div class="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3 space-y-2">
+          <div class="flex items-center justify-between flex-wrap gap-2">
+            <span class="font-semibold text-zinc-700">把改好的版本粘贴到这里（多版本用一行 <code class="bg-zinc-200 px-1 rounded">---</code> 分隔），自动验算谁最好并标出红绿 Diff：</span>
+            <button type="button" id="verifyManualBtn" class="px-3 py-1.5 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800 transition">验算对比</button>
+          </div>
+          <textarea id="manualK5Input" rows="4" placeholder="粘贴你改好的文本，或大模型给出的多个候选版本（用 --- 分隔）…" class="w-full rounded-lg border border-zinc-200 bg-white p-2.5 text-xs focus:outline-none focus:border-zinc-900"></textarea>
+        </div>
+
+        <div id="rerankStatus" class="text-zinc-500">支持自动锁住数字/专名防改丢、防止塞虚词刷分，并标出红删绿增 Diff。</div>
+        <div id="rerankCandidatesList" class="space-y-3"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toastBox" class="fixed bottom-5 right-5 z-50 pointer-events-none opacity-0 translate-y-2 transition-all duration-200">
+    <div class="bg-zinc-900 text-white text-xs font-medium px-4 py-2.5 rounded-xl shadow-lg">
+      <span id="toastMsg">操作成功</span>
+    </div>
+  </div>
+
+  <script src="./tingfeng_v4_engine.js"></script>
+</body>
+</html>

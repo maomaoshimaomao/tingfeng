@@ -1,0 +1,27 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Environment & secrets
+.env
+*.key
+*.pem
+
+# Local-only benchmark corpora, copyrighted book samples & ad-hoc experiment scripts
+modern_benchmark.json
+theory_eval_report.json
+theory_eval_v51_refinements.json
+web_comment_eval.json
+build_bundle.py
+build_modern_benchmark.py
+eval_theory_coverage.py
+eval_v5_refinements.py
+eval_web_comments.py
+eval_tieba_bots.py
+verify_v5_benchmark.py
+*.log
+.DS_Store
+Thumbs.db

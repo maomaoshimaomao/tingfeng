@@ -1,0 +1,1242 @@
+#!/usr/bin/env python3
+"""
+听风 (TingFeng) v5.1 极简反雕花单源内核 (tingfeng_gate.py)
+
+设计原则（反局部雕花 + 多尺度统计门禁 + 双轨分流）：
+  - 零第三方分词依赖、零题材词尾补丁、零手写词性猜边界；
+  - 全部诊断规则严格限定为「纯字音 / 真 IPA 韵核 / 纯标点气口 / 封闭类虚词」的分词无关铁律：
+      1. HETEROTONE_ADJ (Soft/Hard): 紧邻异字同音异调 (d=1)，书面默读仅作轻量软提示，口播档作硬拦截；
+      2. TONE4_HAMMER / TONE3_PILEUP (Hard): 极端连续去声 (>=6 字且实字>=5) / 极端连续上声 (>=5 字且实字>=4)，
+         放弃强依赖句法树的 3 字微观分支盘查；
+      3. BREATH_EXTREME / BREATH_LONG (Dual-Track): 纯标点双轨气口（叙述 20/28｜对白 16/26，兼容长复句型角色台词）；
+      4. LEFT_BRANCH_MODIFIER (Hard/Soft): 剥离前导介代词并尊重顿号分块的最长无停顿前置“的”定语跨度 (14/19)；
+      5. ASSONANCE_IPA_CLUSTER / TONAL_MONOTONY / TONGUE_TWISTER (Soft):
+         真 IPA 舌尖/齐齿元音拆分 (>=4 异字同韵)、>=9 全平/全仄死水、>=5 非叠词一声高台、对白轨平翘舌绕口；
+      6. 多尺度窗口门禁 (<1500 字单节仅拦局部硬伤，>=1500 字整窗激活 MACRO_LONG_SUFFOCATION /
+         FINAL_TONE_REP / METRONOME / Axis B 告警)；
+      7. Axis A ⊥ Axis B 严格正交（零删减 AISHELL-3 + HC3 同题配对 12 维回归 AUC=0.7072）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pathlib
+import re
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+try:
+    from pypinyin import Style, pinyin as pypinyin_fn  # type: ignore
+    HAS_PYPINYIN = True
+except ImportError:
+    pypinyin_fn = None
+    Style = None
+    HAS_PYPINYIN = False
+
+__version__ = "5.1.0-clean"
+
+ROOT_DIR = pathlib.Path(__file__).resolve().parent
+BUNDLE_PATH = ROOT_DIR / "aishell_hc3_bundle.json"
+
+HANZI_RE = re.compile(r"[\u4e00-\u9fa5]")
+TITLE_RE = re.compile(r"《([^》\r\n]{2,24})》")
+QUOTE_SPAN_RE = re.compile(r"“[^”\r\n]*”|「[^」\r\n]*」")
+CLAUSE_SPLIT_MERGE_ENUM_RE = re.compile(r"([，。！？；：——……\n\r]+)")
+COORD_NP_SPLIT_RE = re.compile(r"(?:以及|或者|而且|和|与|及|或)")
+
+# Closed-class context-anchored non-aspectual 了/着/过 lexical compound masks
+NON_ASPECT_LE_RE = re.compile(
+    r"一目了然|不了了之|了不起|(?<![拿取服吃喝配买带吞喂备有没送给递偷换藏])了解(?!药|毒|开|脱|救)|"
+    r"明了|了结|了却|了断|了得|了然|知了|未了|终了"
+)
+NON_ASPECT_ZHE_RE = re.compile(
+    r"着装|衣着|沉着|执着|着落|着想|着手|着眼|着急|着迷|着重|着实|着色|着陆|附着|胶着|显著|名著|著作|着火|着凉|着魔|着意"
+)
+NON_ASPECT_GUO_WORDS = {
+    "通过", "经过", "过去", "过程", "超过", "不过", "过度", "过错", "过敏", "过失", "过分", "过剩", "过境", "过渡", "过往", "过滤",
+}
+# Adverbial '地' (de0) vs noun '地' (di4: 地面/地方/地上/地下/土地/大地/空地/原地/阵地/营地/草地/雪地/湿地/沙地/山地/平地/高地/盆地/基地/场地/工地/墓地/宝地/福地/绝地/死地/境地/余地/田地/天地/各地/本地/外地/当地/异地/内地/腹地/此地/彼地/原地/质地/地步/地点/地址/地区/地带/地盘/地界/地势/地形/地貌/地理/地质/地震/地基/地窖/地牢/地穴/地洞/地底/地板/地砖/地毯/地契)
+NOUN_DI_COMPOUND_RE = re.compile(
+    r"地[面方上下步点址区带盘界势形貌理质震基窖牢穴洞底板砖毯契主狱球图铁道皮]"
+    r"|[土大空原阵营草雪湿沙山平高盆基场工墓宝福绝死境余田天各本外当异内腹此彼质鬼烂破野荒洼盐冻泥石木青黑红白黄绿]地"
+)
+# Locative enclitic '里' (li0) vs lexical '里' (里程/公里/华里/邻里/故里/表里/千里/万里/百里/十里/几里/数里)
+LEXICAL_LI_RE = re.compile(r"[公华邻故表千万百十几数一二三四五六七八九两]里|里[程外应外合]")
+
+NOM_RE = re.compile(
+    r"(?:进行|实现|完成|展开|作出|予以)了?(?:一次|一番|全面|深度|系统|有效|快速)?[\u4e00-\u9fa5]{2,4}"
+    r"|(?:建立|构建|置身)在[\u4e00-\u9fa5，、]{4,22}之上"
+    r"|(?:在|当)[\u4e00-\u9fa5]{3,16}的(?:进程|框架|语境|背景|视野|维度)(?:中|下)"
+    r"|正在[\u4e00-\u9fa5]{2,10}地[\u4e00-\u9fa5]{2,12}的"
+)
+
+# Strictly closed-class grammatical function characters (ZERO domain words!)
+CLOSED_FUNC_CHARS = set(
+    "的得地了着过吗呢吧啊呀哇嘛呗啦咯啵咧嘞"
+    "在从把被向对与和及或而但又也都很更最太只已正刚将便却仍亦皆既未非不没"
+    "这那其此各每你我他她它谁个之所于为以"
+    "是时有会要到去来上下里中内外"
+)
+CLOSED_HETERO_EXEMPT = set(
+    "的得地了着过吗呢吧啊呀哇嘛呗在从把被向对与和及或而但又也都很更最太只已正刚将"
+    "这那其此各每你我他她它谁个之所于为以是时有会要到去来一不没"
+)
+STANDARD_MODAL_CLITICS = set("了着过吗呢吧啊呀哇嘛呗")
+SOUTHERN_MODAL_CLITICS = set("咧咯啵呐嘛嘞噻喔嘢咩喽哇哟哩")
+UNAMBIGUOUS_NEUTRAL_PARTICLES = set("的吗呢吧嘛呗啦咯啵咧嘞")
+
+PROFILES: Dict[str, Dict[str, Any]] = {
+    "novel": {
+        "name": "现代白话小说 (v5.1 极简双轨)",
+        "breath_narr_soft": 20,
+        "breath_narr_hard": 28,
+        "breath_dlg_soft": 16,
+        "breath_dlg_hard": 26,
+        "tone4_hard_len": 6,
+        "tone4_hard_content": 5,
+        "tone3_hard_len": 5,
+        "tone3_hard_content": 4,
+        "left_mod_soft": 14,
+        "left_mod_hard": 19,
+        "macro_long_soft": 16,
+        "macro_long_hard": 18,
+        "metronome_min": 4,
+        "final_rep_min": 4,
+        "final_rep_t4_min": 5,
+        "dialect_narr": "silent",
+        "dialect_dlg": "broadcast",
+        "southern_protect": False,
+        "ai_window_warn": 62,
+        "min_window_han": 1500,
+    },
+    "xianxia": {
+        "name": "仙侠/古风/文白小说 (v5.1 极简双轨)",
+        "breath_narr_soft": 20,
+        "breath_narr_hard": 28,
+        "breath_dlg_soft": 16,
+        "breath_dlg_hard": 26,
+        "tone4_hard_len": 6,
+        "tone4_hard_content": 5,
+        "tone3_hard_len": 5,
+        "tone3_hard_content": 4,
+        "left_mod_soft": 14,
+        "left_mod_hard": 19,
+        "macro_long_soft": 16,
+        "macro_long_hard": 18,
+        "metronome_min": 4,
+        "final_rep_min": 4,
+        "final_rep_t4_min": 5,
+        "dialect_narr": "silent",
+        "dialect_dlg": "broadcast",
+        "southern_protect": True,
+        "ai_window_warn": 65,
+        "min_window_han": 1500,
+    },
+    "speech": {
+        "name": "口播/对白/台词 (v5.1)",
+        "breath_narr_soft": 16,
+        "breath_narr_hard": 22,
+        "breath_dlg_soft": 16,
+        "breath_dlg_hard": 22,
+        "tone4_hard_len": 5,
+        "tone4_hard_content": 4,
+        "tone3_hard_len": 4,
+        "tone3_hard_content": 3,
+        "left_mod_soft": 11,
+        "left_mod_hard": 15,
+        "macro_long_soft": 14,
+        "macro_long_hard": 16,
+        "metronome_min": 3,
+        "final_rep_min": 4,
+        "final_rep_t4_min": 5,
+        "dialect_narr": "broadcast",
+        "dialect_dlg": "broadcast",
+        "southern_protect": False,
+        "ai_window_warn": 58,
+        "min_window_han": 800,
+    },
+    "essay": {
+        "name": "评论/长文/说明文 (v5.1)",
+        "breath_narr_soft": 22,
+        "breath_narr_hard": 30,
+        "breath_dlg_soft": 18,
+        "breath_dlg_hard": 26,
+        "tone4_hard_len": 6,
+        "tone4_hard_content": 5,
+        "tone3_hard_len": 5,
+        "tone3_hard_content": 4,
+        "left_mod_soft": 15,
+        "left_mod_hard": 20,
+        "macro_long_soft": 18,
+        "macro_long_hard": 20,
+        "metronome_min": 3,
+        "final_rep_min": 4,
+        "final_rep_t4_min": 5,
+        "dialect_narr": "silent",
+        "dialect_dlg": "silent",
+        "southern_protect": False,
+        "ai_window_warn": 60,
+        "min_window_han": 1500,
+    },
+}
+
+_BUNDLE: Optional[Dict[str, Any]] = None
+_BUILTIN_CHAR_MAP: Dict[str, str] = {}
+_BIGRAM_OVERRIDE: Dict[str, Tuple[str, str]] = {}
+_PW_SET: Set[str] = set()
+_BIGRAM_NEUTRAL: Dict[str, str] = {}
+
+
+def _ensure_bundle() -> Dict[str, Any]:
+    global _BUNDLE
+    if _BUNDLE is not None:
+        return _BUNDLE
+    if not BUNDLE_PATH.is_file():
+        raise FileNotFoundError(f"Missing lexicon bundle: {BUNDLE_PATH}")
+    _BUNDLE = json.loads(BUNDLE_PATH.read_text(encoding="utf-8"))
+    for syl, chars in _BUNDLE.get("BUILTIN_SYL_GROUPS", {}).items():
+        for ch in chars:
+            _BUILTIN_CHAR_MAP[ch] = syl
+    for bg, pair in _BUNDLE.get("POLYPHONE_PHRASES", []):
+        if isinstance(pair, list) and len(pair) == 2:
+            _BIGRAM_OVERRIDE[bg] = (pair[0], pair[1])
+    _PW_SET.update(_BUNDLE.get("DISYLLABIC_PW_LIST", []))
+    _PW_SET.update(_BUNDLE.get("V4_EXTRA_PW_LIST", []))
+    _BIGRAM_NEUTRAL.update(_BUNDLE.get("BIGRAM_NEUTRAL_MAP", {}))
+    return _BUNDLE
+
+
+def _parse_seg(py: str) -> Tuple[str, str, str, str, str]:
+    if not py:
+        return "", "", "zero", "open", ""
+    s = py.lower().replace("v", "ü")
+    inis = ("zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w")
+    ini = ""
+    for cand in inis:
+        if s.startswith(cand):
+            ini = cand
+            break
+    fin = s[len(ini):]
+    if ini in ("j", "q", "x", "y") and fin.startswith("u"):
+        fin = "ü" + fin[1:]
+    if ini in ("b", "p", "m", "f"):
+        grp = "labial"
+    elif ini in ("d", "t", "n", "l"):
+        grp = "alveolar"
+    elif ini in ("g", "k", "h"):
+        grp = "velar"
+    elif ini in ("j", "q", "x"):
+        grp = "palatal"
+    elif ini in ("zh", "ch", "sh", "r"):
+        grp = "retroflex"
+    elif ini in ("z", "c", "s"):
+        grp = "dental_sib"
+    else:
+        grp = "zero"
+    nasal = "velar_ng" if fin.endswith("ng") else ("alv_n" if fin.endswith("n") else "open")
+    if fin == "i":
+        if ini in ("z", "c", "s"):
+            ipa_fin = "i_dent_apical"
+        elif ini in ("zh", "ch", "sh", "r"):
+            ipa_fin = "i_retro_apical"
+        else:
+            ipa_fin = "i_palatal"
+    else:
+        ipa_fin = fin
+    return ini, fin, grp, nasal, ipa_fin
+
+
+def _analyze_hanzi_run(run: str, run_locked_mask: Optional[Sequence[bool]] = None) -> List[Dict[str, Any]]:
+    """Pure phonological syllable analyzer — ZERO external tokenizer dependency."""
+    bundle = _ensure_bundle()
+    syl_surp = bundle["AISHELL_SYL_SURP"]
+    default_surp = float(bundle.get("AISHELL_DEFAULT_SURP", 19.493))
+    n = len(run)
+
+    le_lex = {k for m in NON_ASPECT_LE_RE.finditer(run) for k in range(m.start(), m.end()) if run[k] == "了"}
+    zhe_lex = {k for m in NON_ASPECT_ZHE_RE.finditer(run) for k in range(m.start(), m.end()) if run[k] == "着"}
+    di_noun = {k for m in NOUN_DI_COMPOUND_RE.finditer(run) for k in range(m.start(), m.end()) if run[k] == "地"}
+    li_lex = {k for m in LEXICAL_LI_RE.finditer(run) for k in range(m.start(), m.end()) if run[k] == "里"}
+
+    syl_arr = [_BUILTIN_CHAR_MAP.get(ch, "") for ch in run]
+    k = 0
+    while k < n - 1:
+        bg = run[k : k + 2]
+        if bg in _BIGRAM_OVERRIDE:
+            syl_arr[k], syl_arr[k + 1] = _BIGRAM_OVERRIDE[bg]
+            k += 2
+        else:
+            k += 1
+
+    py_list: List[str] = []
+    if HAS_PYPINYIN and pypinyin_fn is not None:
+        raw_py = pypinyin_fn(run, style=Style.TONE3, neutral_tone_with_five=False, errors=lambda x: [""] * len(x))
+        py_list = [item[0] if item else "" for item in raw_py]
+
+    tokens: List[Dict[str, Any]] = []
+    for idx, ch in enumerate(run):
+        py_raw = ""
+        lex_tone = 0
+        if py_list and idx < len(py_list) and py_list[idx]:
+            s = py_list[idx].replace("v", "ü")
+            if s[-1] in "1234":
+                lex_tone = int(s[-1])
+                py_raw = s[:-1]
+            elif s[-1] in "05":
+                lex_tone = 0
+                py_raw = s[:-1]
+            else:
+                lex_tone = 0
+                py_raw = s
+            if syl_arr[idx].endswith("0"):
+                lex_tone = 0
+                py_raw = syl_arr[idx][:-1].replace("v", "ü")
+        elif syl_arr[idx]:
+            lex_tone = int(syl_arr[idx][-1]) if syl_arr[idx][-1].isdigit() else 0
+            py_raw = syl_arr[idx][:-1].replace("v", "ü")
+
+        if idx > 0:
+            bg = run[idx - 1 : idx + 1]
+            if bg in _BIGRAM_NEUTRAL:
+                lex_tone = 0
+                py_raw = _BIGRAM_NEUTRAL[bg][:-1].replace("v", "ü")
+
+        # Pure closed-class aspectual / adverbial / locative neutral-tone marking
+        if ch in UNAMBIGUOUS_NEUTRAL_PARTICLES:
+            lex_tone = 0
+        elif ch == "了":
+            if idx in le_lex:
+                py_raw, lex_tone = "liao", 3
+            else:
+                py_raw, lex_tone = "le", 0
+        elif ch == "着":
+            if idx in zhe_lex:
+                if py_raw in ("zhe", ""):
+                    py_raw, lex_tone = "zhuo", 2
+            elif idx > 0:
+                py_raw, lex_tone = "zhe", 0
+        elif ch == "过" and idx > 0:
+            prev_bg = run[idx - 1 : idx + 1]
+            next_bg = run[idx : idx + 2] if idx + 1 < n else ""
+            if prev_bg not in NON_ASPECT_GUO_WORDS and next_bg not in NON_ASPECT_GUO_WORDS:
+                lex_tone = 0
+        elif ch == "地" and idx > 0 and idx < n - 1 and idx not in di_noun:
+            py_raw, lex_tone = "de", 0
+        elif ch == "里" and idx > 0 and idx not in li_lex:
+            lex_tone = 0
+
+        ini, fin, grp, nasal, ipa_fin = _parse_seg(py_raw)
+        tokens.append({
+            "char": ch, "py_raw": py_raw, "initial": ini, "final": fin, "ipa_fin": ipa_fin,
+            "group": grp, "nasal": nasal, "lex_tone": lex_tone, "tone": lex_tone,
+            "is_func": ch in CLOSED_FUNC_CHARS,
+            "is_locked": bool(run_locked_mask[idx]) if run_locked_mask is not None else False,
+        })
+
+    # 一 / 不 sandhi
+    ordinals = set("第初十廿零唯统万千百")
+    for k in range(n):
+        cur = tokens[k]
+        nxt = tokens[k + 1] if k + 1 < n else None
+        prv = tokens[k - 1] if k > 0 else None
+        if cur["char"] == "不" and nxt:
+            if prv and prv["char"] == nxt["char"]:
+                cur["tone"] = 0
+            elif nxt["tone"] == 4:
+                cur["tone"] = 2
+        elif cur["char"] == "一" and nxt and not (prv and prv["char"] in ordinals):
+            if nxt["tone"] == 4 or nxt["char"] == "个":
+                cur["tone"] = 2
+            elif 1 <= nxt["tone"] <= 3:
+                cur["tone"] = 4
+
+    # Surface T3 sandhi (pairwise right-to-left trochaic approximation for Chao F0 telemetry)
+    for k in range(n - 1):
+        if tokens[k]["tone"] == 3 and tokens[k + 1]["tone"] == 3:
+            tokens[k]["tone"] = 2
+
+    # Chao targets & AISHELL-3 syllable surprisal
+    for k in range(n):
+        t = tokens[k]
+        prv = tokens[k - 1] if k > 0 else None
+        nxt = tokens[k + 1] if k + 1 < n else None
+        atonal = t["py_raw"].lower().replace("ü", "v")
+        t["atonal"] = atonal
+        t["syl_surp"] = float(syl_surp.get(f"{atonal}{t['tone']}", default_surp)) if atonal else 8.5
+        if t["tone"] == 1:
+            t["f0_on"], t["f0_off"] = 5.0, 5.0
+        elif t["tone"] == 2:
+            t["f0_on"], t["f0_off"] = 3.0, 5.0
+        elif t["tone"] == 3:
+            t["f0_on"], t["f0_off"] = 2.0, (1.1 if nxt else 3.6)
+        elif t["tone"] == 4:
+            t["f0_on"], t["f0_off"] = 5.0, 1.0
+        else:
+            t["f0_on"], t["f0_off"] = (3.2, 3.3) if (prv and prv["lex_tone"] == 3) else (3.0, 2.0)
+        t["upward_reset"] = max(0.0, t["f0_on"] - prv["f0_off"]) if prv else 0.0
+
+    return tokens
+
+
+def _build_locked_mask(text: str, locked_terms: Sequence[str]) -> List[bool]:
+    mask = [False] * len(text)
+    for term in locked_terms:
+        t = term.strip()
+        if len(t) < 2:
+            continue
+        pos = 0
+        while True:
+            pos = text.find(t, pos)
+            if pos == -1:
+                break
+            for k in range(pos, pos + len(t)):
+                mask[k] = True
+            pos += len(t)
+    for m in TITLE_RE.finditer(text):
+        for k in range(m.start(), m.end()):
+            mask[k] = True
+    return mask
+
+
+def _build_quote_mask(text: str) -> List[bool]:
+    mask = [False] * len(text)
+    for m in QUOTE_SPAN_RE.finditer(text):
+        for k in range(m.start(), m.end()):
+            mask[k] = True
+    return mask
+
+
+def _strip_markdown_nonprose(raw_text: str) -> List[Tuple[int, str]]:
+    lines = raw_text.splitlines()
+    in_frontmatter = False
+    out: List[Tuple[int, str]] = []
+    for idx, ln in enumerate(lines, start=1):
+        s = ln.strip()
+        if idx == 1 and s == "---":
+            in_frontmatter = True
+            continue
+        if in_frontmatter:
+            if s == "---":
+                in_frontmatter = False
+            continue
+        if not s or s.startswith("#") or s.startswith(">") or s in ("---", "***", "___"):
+            continue
+        if len(HANZI_RE.findall(s)) == 0:
+            continue
+        out.append((idx, s))
+    return out
+
+
+def _extract_project_locked_terms(project_json_path: Optional[str]) -> List[str]:
+    if not project_json_path:
+        return []
+    p = pathlib.Path(project_json_path)
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    found: Set[str] = set()
+    for key in ("characters", "speakers", "entities", "locked_terms"):
+        val = data.get(key)
+        if isinstance(val, list):
+            for it in val:
+                if isinstance(it, str) and len(it.strip()) >= 2:
+                    found.add(it.strip())
+                elif isinstance(it, dict):
+                    for nk in ("name", "id", "label"):
+                        nv = it.get(nk)
+                        if isinstance(nv, str) and len(HANZI_RE.findall(nv)) >= 2:
+                            found.add(nv.strip())
+        elif isinstance(val, dict):
+            for k in val.keys():
+                if isinstance(k, str) and len(HANZI_RE.findall(k)) >= 2:
+                    found.add(k.strip())
+    return sorted(found)
+
+
+def _is_parallel_enum_de(clause_text: str) -> bool:
+    if re.search(r"(?:[\u4e00-\u9fa5]{1,2}的){3,}", clause_text):
+        return True
+    subs = COORD_NP_SPLIT_RE.split(clause_text)
+    if len(subs) >= 2 and all(s.count("的") <= 1 for s in subs):
+        return True
+    return False
+
+
+def _display_span(text: str, s_idx: int, e_idx: int) -> Tuple[int, int]:
+    """Expand a 2-char adjacent collision cleanly to AISHELL-3 known 2-char words purely for display."""
+    if e_idx - s_idx == 2:
+        if s_idx > 0 and text[s_idx - 1 : s_idx + 1] in _PW_SET:
+            s_idx -= 1
+        if e_idx < len(text) and text[e_idx - 1 : e_idx + 1] in _PW_SET:
+            e_idx += 1
+    return s_idx, e_idx
+
+
+def _audit_block(
+    text: str,
+    prof: Dict[str, Any],
+    locked_terms: Sequence[str],
+    para_idx: int = 1,
+    line_no: int = 1,
+    window_active: bool = True,
+    include_tokens: bool = False,
+) -> Dict[str, Any]:
+    bundle = _ensure_bundle()
+    ocp_oe = bundle["AISHELL_OCP_OE"]
+    tone_trans = bundle["AISHELL_TONE_TRANS"]
+    lr = bundle["PROSODIC_LR_MODEL"]
+
+    locked_mask = _build_locked_mask(text, locked_terms)
+    quote_mask = _build_quote_mask(text)
+
+    char_tokens: List[Dict[str, Any]] = []
+    idx = 0
+    n_txt = len(text)
+    while idx < n_txt:
+        if HANZI_RE.match(text[idx]):
+            end = idx + 1
+            while end < n_txt and HANZI_RE.match(text[end]):
+                end += 1
+            analyzed = _analyze_hanzi_run(text[idx:end], locked_mask[idx:end])
+            for k, a in enumerate(analyzed):
+                a["is_hanzi"] = True
+                a["global_index"] = idx + k
+                a["is_locked"] = locked_mask[idx + k]
+                a["track"] = "dialogue" if quote_mask[idx + k] else "narration"
+                char_tokens.append(a)
+            idx = end
+        else:
+            char_tokens.append({
+                "char": text[idx], "is_hanzi": False, "global_index": idx,
+                "is_locked": False, "track": "dialogue" if quote_mask[idx] else "narration",
+            })
+            idx += 1
+
+    clauses: List[Dict[str, Any]] = []
+    cursor = 0
+    parts = CLAUSE_SPLIT_MERGE_ENUM_RE.split(text)
+    for i in range(0, len(parts), 2):
+        content = parts[i] or ""
+        punct = parts[i + 1] if i + 1 < len(parts) else ""
+        start = cursor
+        end = cursor + len(content)
+        full_end = end + len(punct)
+        toks = [t for t in char_tokens[start:end] if t["is_hanzi"]]
+        if content.strip() or toks:
+            dlg_hz = sum(1 for t in toks if t["track"] == "dialogue")
+            cl_track = "dialogue" if (toks and dlg_hz * 2 >= len(toks)) else "narration"
+            clauses.append({
+                "id": len(clauses), "text": content, "start": start, "end": end,
+                "hanzi_count": len(toks), "tokens": toks, "track": cl_track,
+            })
+        cursor = full_end
+
+    hard_fails: List[Dict[str, Any]] = []
+    soft_warnings: List[Dict[str, Any]] = []
+    window_telemetry: List[Dict[str, Any]] = []
+
+    def add_issue(
+        severity: str,
+        code: str,
+        s_idx: int,
+        e_idx: int,
+        reason: str,
+        fix: str,
+        track: str = "narration",
+        scale: str = "local",
+    ) -> None:
+        item = {
+            "severity": severity,
+            "code": code,
+            "track": track,
+            "scale": scale,
+            "para": para_idx,
+            "line": line_no,
+            "start": s_idx,
+            "end": e_idx,
+            "snippet": text[s_idx:e_idx],
+            "reason": reason,
+            "fix": fix,
+        }
+        if scale == "window" and not window_active:
+            item["severity"] = "telemetry"
+            window_telemetry.append(item)
+        elif severity == "hard":
+            hard_fails.append(item)
+        else:
+            soft_warnings.append(item)
+
+    t3_clusters = 0
+    f0_up_sum = 0.0
+    tone_surp_sum = 0.0
+    tone_pairs = 0
+    ocp_sum = 0.0
+    ocp_pairs = 0
+    de_cnt = 0
+    modal_cnt = 0
+    hetero_w2 = 0
+    all_surp: List[float] = []
+    final_tones: List[Tuple[int, Dict[str, Any], str]] = []
+    axis_a_pen_cnt = {"t3": 0, "t4": 0, "tw": 0, "het": 0, "br": 0, "mod": 0}
+
+    for cl in clauses:
+        toks = cl["tokens"]
+        n = len(toks)
+        if not n:
+            continue
+        cl_track = cl["track"]
+        cur_dialect = prof["dialect_dlg"] if cl_track == "dialogue" else prof["dialect_narr"]
+
+        cl_de = sum(1 for t in toks if t["char"] == "的")
+        de_cnt += cl_de
+        for t in toks:
+            if t["char"] in STANDARD_MODAL_CLITICS or (prof["southern_protect"] and t["char"] in SOUTHERN_MODAL_CLITICS):
+                modal_cnt += 1
+
+        # 1) Extreme T3 pileup (>=5 T3 in silent novel, >=4 in oral speech; zero tokenizer dependence!)
+        r = 0
+        while r < n:
+            if toks[r]["lex_tone"] == 3:
+                e = r + 1
+                while e < n and toks[e]["lex_tone"] == 3:
+                    e += 1
+                seg_len = e - r
+                if seg_len >= 3:
+                    t3_clusters += seg_len - 2
+                if seg_len >= prof["tone3_hard_len"]:
+                    seg = toks[r:e]
+                    content_n = sum(1 for t in seg if not t["is_locked"] and not t["is_func"])
+                    if content_n >= prof["tone3_hard_content"] and len({t["char"] for t in seg}) >= 4:
+                        s_i, e_i = seg[0]["global_index"], seg[-1]["global_index"] + 1
+                        axis_a_pen_cnt["t3"] += 1
+                        add_issue(
+                            "hard", "TONE3_RIGHT_JAM", s_i, e_i,
+                            f"连续 {seg_len} 字三声密集拥堵（实字 {content_n} 字）",
+                            "将中间一两个三声字换为平声（一/二声）近义词断开连读。",
+                            track=cl_track, scale="local",
+                        )
+                r = e
+            else:
+                r += 1
+
+        # 2) Extreme T4 hammer (>=6 T4 in silent novel, >=5 in oral speech; zero tokenizer dependence!)
+        r4 = 0
+        while r4 < n:
+            if toks[r4]["tone"] == 4:
+                e4 = r4 + 1
+                while e4 < n and toks[e4]["tone"] == 4:
+                    e4 += 1
+                seg = toks[r4:e4]
+                content_t4 = sum(1 for t in seg if not t["is_locked"] and not t["is_func"])
+                if len(seg) >= prof["tone4_hard_len"] and content_t4 >= prof["tone4_hard_content"]:
+                    s_i, e_i = seg[0]["global_index"], seg[-1]["global_index"] + 1
+                    axis_a_pen_cnt["t4"] += 1
+                    add_issue(
+                        "hard", "TONE4_HAMMER", s_i, e_i,
+                        f"连续 {len(seg)} 字去声砸地（实字 {content_t4} 字）",
+                        "把中间一两个去声实词换为平声（一/二声）缓冲。",
+                        track=cl_track, scale="local",
+                    )
+                r4 = e4
+            else:
+                r4 += 1
+
+        # Transitions & OCP (Axis A/B quantitative telemetry)
+        for k in range(n - 1):
+            t1, t2 = toks[k], toks[k + 1]
+            f0_up_sum += t2["upward_reset"]
+            st1 = "5" if t1["tone"] == 0 else str(t1["tone"])
+            st2 = "5" if t2["tone"] == 0 else str(t2["tone"])
+            prob = tone_trans.get(st1, {}).get(st2, 0.05)
+            tone_surp_sum += -math.log2(max(prob, 1e-4))
+            tone_pairs += 1
+            if t1["group"] != "zero" and t2["group"] != "zero":
+                oe = ocp_oe.get(f"{t1['group']}->{t2['group']}", 1.0)
+                ocp_sum += math.log2(max(oe, 0.1))
+                ocp_pairs += 1
+
+        # 3) Oral Dialogue/Speech Sibilant Tongue-Twister (Soft, pure consonant place!)
+        if cur_dialect == "broadcast":
+            si = 0
+            while si <= n - 4:
+                win = toks[si : min(n, si + 6)]
+                sibs = [t for t in win if t["group"] in ("retroflex", "dental_sib")]
+                sw = sum(1 for j in range(1, len(sibs)) if sibs[j]["group"] != sibs[j - 1]["group"])
+                if len(sibs) >= 4 and sw >= 2:
+                    axis_a_pen_cnt["tw"] += 1
+                    add_issue(
+                        "soft", "TONGUE_TWISTER",
+                        sibs[0]["global_index"], sibs[-1]["global_index"] + 1,
+                        f"对白/口播平翘舌连续折返 {sw} 次",
+                        "人物台词建议替换其中一个平/翘舌词，避免开口打结。",
+                        track=cl_track, scale="local",
+                    )
+                    si += 5
+                    continue
+                si += 1
+
+        # 4) Pure Punctuation Dual-Track Breath Length (100% tokenizer-invariant!)
+        br_soft = prof["breath_dlg_soft"] if cl_track == "dialogue" else prof["breath_narr_soft"]
+        br_hard = prof["breath_dlg_hard"] if cl_track == "dialogue" else prof["breath_narr_hard"]
+        if n > br_soft:
+            is_hard = n > br_hard
+            if is_hard:
+                axis_a_pen_cnt["br"] += 1
+            add_issue(
+                "hard" if is_hard else "soft",
+                "BREATH_EXTREME" if is_hard else "BREATH_LONG",
+                cl["start"], cl["end"],
+                f"{'对白' if cl_track == 'dialogue' else '叙述'}单句 {n} 字无标点气口（软限 {br_soft} / 硬限 {br_hard} 字）",
+                f"在中间谓语或转折边界加逗号拆句，压到 {br_soft} 字以内。",
+                track=cl_track, scale="local",
+            )
+
+        # 5) Pure Punctuation + Closed-Class LEFT_BRANCH_MODIFIER (respects '、' chunking!)
+        if cl_de >= 1 and not _is_parallel_enum_de(cl["text"]):
+            de_idxs = [k for k in range(n - 1) if toks[k]["char"] == "的"]
+            if de_idxs:
+                last_de = de_idxs[-1]
+                mod_start = 0
+                for b in range(last_de - 1, -1, -1):
+                    if toks[b]["char"] in "是有把被让使令成":
+                        mod_start = b + 1
+                        break
+                while mod_start < last_de and toks[mod_start]["char"] in "在这那个于从向对与和及":
+                    mod_start += 1
+                raw_mod = text[toks[mod_start]["global_index"] : toks[last_de]["global_index"]] if mod_start < last_de else ""
+                chunks = [len(HANZI_RE.findall(c)) for c in raw_mod.split("、")]
+                span_len = max(chunks) if chunks else 0
+                if span_len >= prof["left_mod_soft"]:
+                    is_hard = span_len >= prof["left_mod_hard"]
+                    if is_hard:
+                        axis_a_pen_cnt["mod"] += 1
+                    s_i = toks[mod_start]["global_index"]
+                    e_i = toks[min(n - 1, last_de + 2)]["global_index"] + 1
+                    add_issue(
+                        "hard" if is_hard else "soft",
+                        "LEFT_BRANCH_MODIFIER",
+                        s_i, e_i,
+                        f"无停顿前置左分支定语跨度达 {span_len} 字（默读回视负荷过重）",
+                        "将“的”前长定语拆为前置短句或加顿号/逗号切块。",
+                        track=cl_track, scale="local",
+                    )
+
+        # 6) Strictly Adjacent Heterotone Collision (d=1 Hard, zero tokenizer dependence!)
+        final_tones.append((toks[-1]["tone"], toks[-1], cl_track))
+        for k in range(n):
+            ti = toks[k]
+            all_surp.append(ti["syl_surp"])
+            for d in (1, 2):
+                if k + d < n:
+                    tj = toks[k + d]
+                    if ti["char"] != tj["char"] and ti["atonal"] and ti["atonal"] == tj["atonal"] and ti["tone"] != tj["tone"]:
+                        hetero_w2 += 1
+                        if d == 1:
+                            # Skip known single-word lexical pair (e.g. 琵琶/悄悄) and closed-class function/copula chars
+                            pair_str = ti["char"] + tj["char"]
+                            if (
+                                pair_str not in _PW_SET
+                                and not (ti["is_locked"] and tj["is_locked"])
+                                and ti["char"] not in CLOSED_HETERO_EXEMPT
+                                and tj["char"] not in CLOSED_HETERO_EXEMPT
+                                and ti["tone"] != 0 and tj["tone"] != 0
+                            ):
+                                s_i, e_i = _display_span(text, ti["global_index"], tj["global_index"] + 1)
+                                is_het_hard = (cur_dialect == "broadcast" and prof["dialect_narr"] == "broadcast")
+                                if is_het_hard:
+                                    axis_a_pen_cnt["het"] += 1
+                                add_issue(
+                                    "hard" if is_het_hard else "soft",
+                                    "HETEROTONE_ADJ", s_i, e_i,
+                                    f"相邻音节同音不同调：{ti['char']}({ti['atonal']}{ti['tone']}) ↔ {tj['char']}({tj['atonal']}{tj['tone']})",
+                                    f"口播或精修时可酌情错开 {ti['atonal']} 音；若属自然固定搭配（如「科技基金」「现实世界」）可直接保留。",
+                                    track=cl_track, scale="local",
+                                )
+
+        # 7) True IPA Vowel Assonance (>=4 distinct non-neutral chars sharing exact IPA nucleus; zero tokenizer!)
+        ra = 0
+        while ra < n:
+            f0 = toks[ra]["ipa_fin"]
+            if f0 and toks[ra]["tone"] != 0:
+                ea = ra + 1
+                while ea < n and toks[ea]["ipa_fin"] == f0 and toks[ea]["tone"] != 0:
+                    ea += 1
+                sub = toks[ra:ea]
+                chars = [t["char"] for t in sub]
+                if len(sub) >= 4 and len(set(chars)) >= 4 and not all(t["is_locked"] for t in sub):
+                    add_issue(
+                        "soft", "ASSONANCE_IPA_CLUSTER",
+                        sub[0]["global_index"], sub[-1]["global_index"] + 1,
+                        f"连续 {len(sub)} 字真同韵母叠韵粘连（{''.join(chars)}，韵核 {f0}）",
+                        "替换其中一两字韵母拉开音色。",
+                        track=cl_track, scale="local",
+                    )
+                ra = ea
+            else:
+                ra += 1
+
+        # 8) Tonal Monotony (>=9 consecutive ping/ze, or >=5 distinct non-reduplicated T1 [55]; zero tokenizer!)
+        rp = 0
+        while rp < n:
+            t0 = toks[rp]["tone"]
+            if t0 in (1, 2, 3, 4):
+                cls0 = "ping" if t0 in (1, 2) else "ze"
+                ep = rp + 1
+                while ep < n and toks[ep]["tone"] in ((1, 2) if cls0 == "ping" else (3, 4)):
+                    ep += 1
+                if (ep - rp) >= 9:
+                    sub = toks[rp:ep]
+                    add_issue(
+                        "soft", "TONAL_MONOTONY",
+                        sub[0]["global_index"], sub[-1]["global_index"] + 1,
+                        f"连续 {ep - rp} 字全{'平' if cls0 == 'ping' else '仄'}声调死水（{''.join(t['char'] for t in sub)}）",
+                        f"在中间插入一两个{'仄' if cls0 == 'ping' else '平'}声词恢复语调起伏。",
+                        track=cl_track, scale="local",
+                    )
+                rp = ep
+            else:
+                rp += 1
+
+        r1 = 0
+        while r1 < n:
+            if toks[r1]["tone"] == 1:
+                e1 = r1 + 1
+                while e1 < n and toks[e1]["tone"] == 1:
+                    e1 += 1
+                sub = toks[r1:e1]
+                # Requiring >=4 distinct chars naturally exempts onomatopoeia/reduplication (呜噜噜 / 呼哧呼哧 / 吱吱喳喳)!
+                if len(sub) >= 5 and len({t["char"] for t in sub}) >= 4 and not any(t["is_locked"] for t in sub):
+                    add_issue(
+                        "soft", "TONAL_MONOTONY",
+                        sub[0]["global_index"], sub[-1]["global_index"] + 1,
+                        f"连续 {len(sub)} 字非叠词一声高平调（{''.join(t['char'] for t in sub)}）",
+                        "将中间一字替换为曲折调（二/三/四声），打断高平刺耳感。",
+                        track=cl_track, scale="local",
+                    )
+                r1 = e1
+            else:
+                r1 += 1
+
+    # 9) Formal verb nominalization regex
+    for m in NOM_RE.finditer(text):
+        hit = m.group(0)
+        is_hard = hit.startswith("正在") and hit.endswith("的")
+        add_issue(
+            "hard" if is_hard else "soft",
+            "DE_TRANSLATIONESE" if is_hard else "DE_NOMINAL",
+            m.start(), m.end(),
+            f"形式动词/欧化包孕「{hit}」",
+            "剥除形式动词壳或拆为短主谓句。",
+            track="dialogue" if quote_mask[m.start()] else "narration",
+            scale="local",
+        )
+
+    # 10) Window-level Macro-Rhythm: MACRO_LONG_SUFFOCATION (pure clause length!)
+    mi = 0
+    while mi < len(clauses):
+        if clauses[mi]["hanzi_count"] >= prof["macro_long_soft"]:
+            mj = mi + 1
+            while mj < len(clauses) and clauses[mj]["hanzi_count"] >= prof["macro_long_soft"]:
+                mj += 1
+            if (mj - mi) >= 3:
+                run_lens = [clauses[x]["hanzi_count"] for x in range(mi, mj)]
+                is_hard = all(x >= prof["macro_long_hard"] for x in run_lens)
+                add_issue(
+                    "hard" if is_hard else "soft",
+                    "MACRO_LONG_SUFFOCATION",
+                    clauses[mi]["start"], clauses[mj - 1]["end"],
+                    f"连续 {mj - mi} 个长分句无短句泄压（{'/'.join(str(x) for x in run_lens)}字）",
+                    "把中间一句压短至 6~10 字作为气口泄压，恢复流水句张弛感。",
+                    track=clauses[mi]["track"], scale="window",
+                )
+            mi = mj
+        else:
+            mi += 1
+
+    # 11) Window-level FINAL_TONE_REP (>=4 same tone; >=5 for T4)
+    f = 0
+    while f < len(final_tones):
+        ft0 = final_tones[f][0]
+        if 1 <= ft0 <= 4:
+            fe = f + 1
+            while fe < len(final_tones) and final_tones[fe][0] == ft0:
+                fe += 1
+            req = prof["final_rep_t4_min"] if ft0 == 4 else prof["final_rep_min"]
+            if (fe - f) >= req:
+                last_t = final_tones[fe - 1][1]
+                chars_str = "→".join(x[1]["char"] for x in final_tones[f:fe])
+                add_issue(
+                    "soft", "FINAL_TONE_REP",
+                    last_t["global_index"], last_t["global_index"] + 1,
+                    f"连续 {fe - f} 分句同调收尾（{chars_str}，均为 {ft0} 声）",
+                    f"微调末句结尾字「{last_t['char']}」错开句尾声调。",
+                    track=final_tones[fe - 1][2], scale="window",
+                )
+            f = fe
+        else:
+            f += 1
+
+    # 12) Window-level METRONOME
+    m_min = prof["metronome_min"]
+    if len(clauses) >= m_min:
+        mi = 0
+        while mi <= len(clauses) - m_min:
+            win = clauses[mi : mi + m_min]
+            lens_w = [c["hanzi_count"] for c in win]
+            if min(lens_w) >= 6 and (max(lens_w) - min(lens_w)) <= 1:
+                me = mi + m_min - 1
+                while me + 1 < len(clauses) and abs(clauses[me + 1]["hanzi_count"] - win[0]["hanzi_count"]) <= 1:
+                    me += 1
+                add_issue(
+                    "soft", "METRONOME",
+                    clauses[mi]["start"], clauses[me]["end"],
+                    f"连续 {me - mi + 1} 句等长节拍（{'/'.join(str(c['hanzi_count']) for c in clauses[mi:me+1])}字）",
+                    "将其中一句压短至 4~6 字或合并相邻两句，打破等长感（有意排比可忽略）。",
+                    track=clauses[mi]["track"], scale="window",
+                )
+                mi = me + 1
+            else:
+                mi += 1
+
+    # Quantitative Axis A + Axis B (Strictly Orthogonal — HC3 Paired 12-dim LR preserved verbatim)
+    all_hanzi = [t for t in char_tokens if t["is_hanzi"]]
+    total_hz = len(all_hanzi)
+    narr_hz = sum(1 for t in all_hanzi if t["track"] == "narration")
+    dlg_hz = total_hz - narr_hz
+    tone_counts = {0: 0, 1: 0, 2: 0, 3: 0, 4: 0}
+    for t in all_hanzi:
+        tone_counts[t["tone"]] = tone_counts.get(t["tone"], 0) + 1
+
+    lens = [c["hanzi_count"] for c in clauses if c["hanzi_count"] > 0]
+    m_cl = len(lens)
+    avg_len = sum(lens) / m_cl if m_cl else 0.0
+    max_len = max(lens) if m_cl else 0
+
+    prior_cv, prior_npvi, prior_rep = lr["means"][0], lr["means"][1], lr["means"][10]
+    cv_raw, cv_eff, npvi_eff = 0.0, prior_cv, prior_npvi
+    w_shrink = 0.0
+    if m_cl >= 2 and avg_len > 0:
+        sd_unbiased = math.sqrt(sum((x - avg_len) ** 2 for x in lens) / (m_cl - 1))
+        cv_raw = (1.0 + 1.0 / (4.0 * m_cl)) * (sd_unbiased / avg_len)
+        npvi_raw = 100.0 * sum(abs(lens[k] - lens[k - 1]) / max(0.5 * (lens[k] + lens[k - 1]), 1e-6) for k in range(1, m_cl)) / (m_cl - 1)
+        w_shrink = (m_cl - 1) / (m_cl - 1 + 4.0)
+        cv_eff = w_shrink * cv_raw + (1.0 - w_shrink) * prior_cv
+        npvi_eff = w_shrink * npvi_raw + (1.0 - w_shrink) * prior_npvi
+
+    uid_std, uid_diff = 2.8495, 2.813
+    if len(all_surp) >= 3:
+        sm = sum(all_surp) / len(all_surp)
+        uid_std = math.sqrt(sum((v - sm) ** 2 for v in all_surp) / len(all_surp))
+        uid_diff = sum(abs(all_surp[u] - all_surp[u - 1]) for u in range(1, len(all_surp))) / (len(all_surp) - 1)
+
+    final_rep = prior_rep
+    if len(final_tones) >= 2:
+        same = sum(1 for k in range(1, len(final_tones)) if final_tones[k][0] == final_tones[k - 1][0])
+        raw_rep = (same / (len(final_tones) - 1)) * 100.0
+        final_rep = w_shrink * raw_rep + (1.0 - w_shrink) * prior_rep
+
+    t5_pct = (tone_counts[0] / total_hz * 100.0) if total_hz else 0.0
+    t4_pct = (tone_counts[4] / total_hz * 100.0) if total_hz else 0.0
+    modal_p100 = (modal_cnt / total_hz * 100.0) if total_hz else 0.0
+    de_p100 = (de_cnt / total_hz * 100.0) if total_hz else 0.0
+    t3_p100 = (t3_clusters / total_hz * 100.0) if total_hz else 0.0
+    hetero_p100 = (hetero_w2 / total_hz * 100.0) if total_hz else 0.0
+    f0_up_mean = (f0_up_sum / tone_pairs) if tone_pairs else 0.0
+    tone_surp_mean = (tone_surp_sum / tone_pairs) if tone_pairs else 2.0807
+    ocp_mean = (ocp_sum / ocp_pairs) if ocp_pairs else 0.0
+
+    norm = max(0.7, total_hz / 100.0)
+    f0_pen = (f0_up_mean - 1.72) * 42.0 if f0_up_mean > 1.72 else 0.0
+    ax_tone = max(15, round(100 - (axis_a_pen_cnt["t3"] * 18 + axis_a_pen_cnt["t4"] * 16) / norm - f0_pen)) if total_hz else 100
+    ocp_pen = abs(ocp_mean + 0.025) * 200.0 if (prof["dialect_narr"] == "broadcast" and ocp_mean < -0.025) else 0.0
+    ax_ini = max(15, round(100 - (axis_a_pen_cnt["tw"] * 15 + axis_a_pen_cnt["het"] * 18) / norm - ocp_pen)) if total_hz else 100
+    ax_fin = max(20, round(100 - axis_a_pen_cnt["mod"] * 16 / norm)) if total_hz else 100
+    over_rate = sum(
+        1 for c in clauses
+        if c["hanzi_count"] > (prof["breath_dlg_soft"] if c["track"] == "dialogue" else prof["breath_narr_soft"])
+    ) / m_cl if m_cl else 0.0
+    ax_br = max(15, round(100 - axis_a_pen_cnt["br"] * 20 / norm - over_rate * 22)) if total_hz else 100
+    fluency = round(ax_tone * 0.30 + ax_ini * 0.25 + ax_fin * 0.17 + ax_br * 0.28) if total_hz else 0
+
+    eff_t5 = max(t5_pct, lr["means"][4]) if prof["southern_protect"] else t5_pct
+    feat_map = {
+        "cv_iph": cv_eff, "npvi_iph": npvi_eff, "mean_iph": avg_len or lr["means"][2],
+        "de_per_100": de_p100, "t5_ratio": eff_t5, "modal_clitic_per_100": modal_p100,
+        "uid_local_diff": uid_diff, "uid_surp_std": uid_std,
+        "heterotone_syl_per_100": hetero_p100, "t3_cluster_per_100": t3_p100,
+        "final_tone_rep": final_rep, "tone_surprisal": tone_surp_mean,
+    }
+    logit = float(lr["intercept"])
+    for i, fn in enumerate(lr["features"]):
+        z = max(-3.2, min(3.2, (feat_map[fn] - lr["means"][i]) / lr["stds"][i]))
+        logit += z * lr["betas"][i]
+    ai_risk = round(100.0 / (1.0 + math.exp(-logit))) if total_hz else 0
+    ci_hw = 0 if (total_hz == 0 or (m_cl > 5 and total_hz >= 70)) else round(18.0 / math.sqrt(max(1.0, m_cl / 2.0)))
+
+    narr_lens = [c["hanzi_count"] for c in clauses if c["track"] == "narration" and c["hanzi_count"] > 0]
+    dlg_lens = [c["hanzi_count"] for c in clauses if c["track"] == "dialogue" and c["hanzi_count"] > 0]
+
+    out: Dict[str, Any] = {
+        "total_hanzi": total_hz,
+        "narr_hanzi": narr_hz,
+        "dlg_hanzi": dlg_hz,
+        "clauses": m_cl,
+        "avg_clause_len": round(avg_len, 1),
+        "max_clause_len": max_len,
+        "narr_avg_len": round(sum(narr_lens) / len(narr_lens), 1) if narr_lens else 0.0,
+        "dlg_avg_len": round(sum(dlg_lens) / len(dlg_lens), 1) if dlg_lens else 0.0,
+        "cv": round(cv_eff, 3),
+        "npvi": round(npvi_eff, 1),
+        "t5_pct": round(t5_pct, 1),
+        "t4_pct": round(t4_pct, 1),
+        "fluency_score": fluency,
+        "ai_risk": ai_risk,
+        "ci_half_width": ci_hw,
+        "hard_fails": hard_fails,
+        "soft_warnings": soft_warnings,
+        "window_telemetry": window_telemetry,
+    }
+    if include_tokens:
+        out["tokens"] = [
+            {
+                "c": t["char"],
+                "h": bool(t["is_hanzi"]),
+                "tr": t.get("track", "narration"),
+                "py": t.get("py_raw", ""),
+                "tn": t.get("tone", 0),
+                "lt": t.get("lex_tone", 0),
+                "lk": bool(t.get("is_locked", False)),
+                "fn": bool(t.get("is_func", False)),
+            }
+            for t in char_tokens
+        ]
+    return out
+
+
+def audit_prosody(
+    raw_text: str,
+    profile: str = "novel",
+    locked_terms: Optional[Sequence[str]] = None,
+    strict: bool = False,
+    scale_mode: str = "auto",
+    project_json: Optional[str] = None,
+    include_tokens: bool = False,
+) -> Dict[str, Any]:
+    prof = PROFILES.get(profile, PROFILES["novel"])
+    locked = list(locked_terms or [])
+    if project_json:
+        locked.extend(_extract_project_locked_terms(project_json))
+    locked = sorted(set(x.strip() for x in locked if x.strip()))
+
+    paras = _strip_markdown_nonprose(raw_text)
+    if not paras:
+        return {
+            "version": __version__, "pass": True, "profile": profile, "profile_name": prof["name"],
+            "total_hanzi": 0, "paragraphs_count": 0, "fluency_score": 100, "ai_risk": 0,
+            "scale_gate": {"mode": scale_mode, "window_active": False, "min_window_han": prof["min_window_han"]},
+            "tracks": {"narration": {"hanzi": 0, "avg_len": 0.0}, "dialogue": {"hanzi": 0, "avg_len": 0.0}},
+            "hard_fail_count": 0, "soft_warning_count": 0, "window_telemetry_count": 0,
+            "hard_fails": [], "soft_warnings": [], "window_telemetry": [], "hotspot_paragraphs": [],
+        }
+
+    joined = "\n".join(p_txt for _, p_txt in paras)
+    total_hanzi_est = len(HANZI_RE.findall(joined))
+    if scale_mode == "window_force":
+        window_active = True
+    elif scale_mode == "beat_only":
+        window_active = False
+    else:
+        window_active = total_hanzi_est >= prof["min_window_han"]
+
+    global_res = _audit_block(joined, prof, locked, para_idx=0, line_no=1, window_active=window_active, include_tokens=False)
+
+    all_hard: List[Dict[str, Any]] = []
+    all_soft: List[Dict[str, Any]] = []
+    all_telemetry: List[Dict[str, Any]] = []
+    hotspots: List[Dict[str, Any]] = []
+    para_views: List[Dict[str, Any]] = []
+
+    for p_idx, (line_no, p_txt) in enumerate(paras, start=1):
+        pr = _audit_block(p_txt, prof, locked, para_idx=p_idx, line_no=line_no, window_active=window_active, include_tokens=include_tokens)
+        all_hard.extend(pr["hard_fails"])
+        all_soft.extend(pr["soft_warnings"])
+        all_telemetry.extend(pr["window_telemetry"])
+
+        if pr["hard_fails"] or pr["fluency_score"] < 78:
+            hotspots.append({
+                "para": p_idx, "line": line_no, "hanzi": pr["total_hanzi"],
+                "fluency_score": pr["fluency_score"], "ai_risk": pr["ai_risk"],
+                "hard_fails": len(pr["hard_fails"]), "soft_warnings": len(pr["soft_warnings"]),
+                "preview": p_txt[:34] + ("…" if len(p_txt) > 34 else ""),
+            })
+        if include_tokens:
+            para_views.append({
+                "para": p_idx,
+                "line": line_no,
+                "text": p_txt,
+                "hanzi": pr["total_hanzi"],
+                "fluency_score": pr["fluency_score"],
+                "ai_risk": pr["ai_risk"],
+                "hard_fails": pr["hard_fails"],
+                "soft_warnings": pr["soft_warnings"],
+                "window_telemetry": pr["window_telemetry"],
+                "tokens": pr.get("tokens", []),
+            })
+
+    if global_res["ai_risk"] >= prof["ai_window_warn"]:
+        ai_item = {
+            "severity": "soft" if window_active else "telemetry",
+            "code": "HIGH_AI_RHYTHM_WINDOW",
+            "track": "all",
+            "scale": "window",
+            "para": 0,
+            "line": 1,
+            "start": 0,
+            "end": min(32, len(joined)),
+            "snippet": joined[:32] + ("…" if len(joined) > 32 else ""),
+            "reason": f"整窗 AI 节律后验偏高 ({global_res['ai_risk']}%，CV={global_res['cv']:.2f}，nPVI={global_res['npvi']})",
+            "fix": "拉大长短句落差、减少等长排比与形式动词壳，补充动作细节与自然气口变化。",
+        }
+        if window_active:
+            all_soft.append(ai_item)
+        else:
+            all_telemetry.append(ai_item)
+
+    passed = (len(all_hard) == 0) and (not strict or len(all_soft) == 0)
+    res: Dict[str, Any] = {
+        "version": __version__,
+        "pass": passed,
+        "profile": profile,
+        "profile_name": prof["name"],
+        "total_hanzi": global_res["total_hanzi"],
+        "paragraphs_count": len(paras),
+        "clauses": global_res["clauses"],
+        "avg_clause_len": global_res["avg_clause_len"],
+        "max_clause_len": global_res["max_clause_len"],
+        "cv": global_res["cv"],
+        "npvi": global_res["npvi"],
+        "t5_pct": global_res["t5_pct"],
+        "t4_pct": global_res["t4_pct"],
+        "fluency_score": global_res["fluency_score"],
+        "ai_risk": global_res["ai_risk"],
+        "ci_half_width": global_res["ci_half_width"],
+        "scale_gate": {
+            "mode": scale_mode,
+            "window_active": window_active,
+            "min_window_han": prof["min_window_han"],
+            "note": (
+                f"已达 {prof['min_window_han']} 字主统计窗口：局部铁律 + 篇章窗口统计双启用"
+                if window_active
+                else f"当前 {global_res['total_hanzi']} 字 < {prof['min_window_han']} 字：仅局部铁律拦门，篇章统计降为软遥测"
+            ),
+        },
+        "tracks": {
+            "narration": {"hanzi": global_res["narr_hanzi"], "avg_len": global_res["narr_avg_len"]},
+            "dialogue": {"hanzi": global_res["dlg_hanzi"], "avg_len": global_res["dlg_avg_len"]},
+        },
+        "hard_fail_count": len(all_hard),
+        "soft_warning_count": len(all_soft),
+        "window_telemetry_count": len(all_telemetry),
+        "hard_fails": all_hard,
+        "soft_warnings": all_soft,
+        "window_telemetry": all_telemetry,
+        "hotspot_paragraphs": hotspots,
+    }
+    if include_tokens:
+        res["paragraphs"] = para_views
+    return res
+
+
+def format_markdown(res: Dict[str, Any], source_label: str = "") -> str:
+    badge = "✅ PASS" if res["pass"] else "❌ FAIL"
+    ci = f"±{res['ci_half_width']}%" if res.get("ci_half_width") else ""
+    sg = res.get("scale_gate", {})
+    tr = res.get("tracks", {})
+    lines = [
+        f"# 听风 v{res.get('version', __version__)} 极简反雕花审校报告 {badge}" + (f" · `{source_label}`" if source_label else ""),
+        f"- **档位**：{res.get('profile_name', res['profile'])} · **体量**：{res['total_hanzi']} 字 / {res['paragraphs_count']} 段（叙述 {tr.get('narration',{}).get('hanzi',0)} 字均 {tr.get('narration',{}).get('avg_len',0)}｜对白 {tr.get('dialogue',{}).get('hanzi',0)} 字均 {tr.get('dialogue',{}).get('avg_len',0)}）",
+        f"- **尺度门禁**：{sg.get('note', '')}",
+        f"- **总指标**：顺口度 **{res['fluency_score']}/100** · AI节律感 **{res['ai_risk']}%{ci}** · 句均 {res['avg_clause_len']} 字（最长 {res['max_clause_len']} 字） · CV={res['cv']} · nPVI={res.get('npvi', 0)} · 轻声 {res['t5_pct']}%",
+        f"- **门禁结果**：硬伤 **{res['hard_fail_count']}** 处 · 软提示 **{res['soft_warning_count']}** 处 · 窗口遥测 **{res.get('window_telemetry_count', 0)}** 处",
+    ]
+    if res["hard_fails"]:
+        lines.append("\n## ❌ 必须修的硬伤 (Hard Fails)")
+        for i, it in enumerate(res["hard_fails"], 1):
+            tk = "对白" if it.get("track") == "dialogue" else "叙述"
+            lines.append(f"{i}. **L{it['line']} (P{it['para']}) [{it['code']} · {tk}]** 「{it['snippet']}」")
+            lines.append(f"   - 诊断：{it['reason']}")
+            lines.append(f"   - 怎么修：{it['fix']}")
+    if res["soft_warnings"]:
+        lines.append("\n## ⚠️ 可选打磨项 (Soft Warnings，展示前 12 条)")
+        for i, it in enumerate(res["soft_warnings"][:12], 1):
+            tk = "对白" if it.get("track") == "dialogue" else ("全窗" if it.get("track") == "all" else "叙述")
+            lines.append(f"{i}. **L{it['line']} (P{it['para']}) [{it['code']} · {tk}]** 「{it['snippet']}」→ {it['fix']}")
+    return "\n".join(lines)
+
+
+def format_repair_prompt(res: Dict[str, Any]) -> str:
+    items = res["hard_fails"] + res["soft_warnings"][:6]
+    if not items:
+        return "当前文本听风 v5.1 声韵门禁全绿，无需声韵返修。"
+    bullets = "\n".join(
+        f"{i}. [L{it['line']} P{it['para']} {it['code']} ({'对白' if it.get('track') == 'dialogue' else '叙述'})] 原文「{it['snippet']}」→ {it['fix']}"
+        for i, it in enumerate(items, 1)
+    )
+    return (
+        f"请仅对下方听风 v5.1 机械声韵门禁标出的具体句段做最小侵入微调"
+        f"（严格保留全部剧情、人名、《功法/书名》、事实锚点与角色对白声纹，其余段落一字不动）：\n\n"
+        f"{bullets}\n"
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="听风 v5.1 极简反雕花单源音系门禁（零分词依赖）")
+    parser.add_argument("input", help="待审校文件路径 (.md / .txt)，传 - 则从 stdin 读取")
+    parser.add_argument("--profile", choices=list(PROFILES.keys()), default="novel", help="文体档位 (默认 novel；仙侠古风用 xianxia)")
+    parser.add_argument("--locked", default="", help="逗号分隔的专名/人名/术语锁定白名单（《书名/功法名》自动锁定）")
+    parser.add_argument("--project-json", default="", help="可选：只读读取外部 JSON 中的显式角色/专名白名单 (characters/entities/locked_terms)")
+    parser.add_argument("--scale-mode", choices=["auto", "beat_only", "window_force"], default="auto", help="多尺度门禁模式 (默认 auto: >=1500字启用窗口统计)")
+    parser.add_argument("--format", choices=["json", "md", "prompt"], default="md", help="输出格式 (json/md/prompt)")
+    parser.add_argument("--strict", action="store_true", help="严格模式：存在 soft_warnings 也返回非零退出码")
+    parser.add_argument("--out", default="", help="可选：将结果写入指定文件")
+    args = parser.parse_args(argv)
+
+    if args.input == "-":
+        raw = sys.stdin.read()
+        label = "stdin"
+    else:
+        p = pathlib.Path(args.input)
+        raw = p.read_text(encoding="utf-8")
+        label = p.name
+
+    locked_terms = [x.strip() for x in re.split(r"[,，]", args.locked) if x.strip()]
+    res = audit_prosody(
+        raw,
+        profile=args.profile,
+        locked_terms=locked_terms,
+        strict=args.strict,
+        scale_mode=args.scale_mode,
+        project_json=args.project_json or None,
+    )
+
+    if args.format == "json":
+        out_str = json.dumps(res, ensure_ascii=False, indent=2)
+    elif args.format == "prompt":
+        out_str = format_repair_prompt(res)
+    else:
+        out_str = format_markdown(res, source_label=label)
+
+    if args.out:
+        pathlib.Path(args.out).write_text(out_str, encoding="utf-8")
+    else:
+        print(out_str)
+
+    return 0 if res["pass"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
