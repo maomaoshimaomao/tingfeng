@@ -486,6 +486,33 @@
       short: "儿化提示",
       cls: "hl-REGIONAL_ERHUA",
       pillCls: "bg-amber-50 text-amber-800 border-amber-200"
+    },
+    CROSS_PARA_RHYTHM_ISO: {
+      axis: "B",
+      priority: 2,
+      axisTag: "跨段同构",
+      label: "跨段落节奏轮廓同构 (DTW)",
+      short: "跨段同构",
+      cls: "hl-METRONOME",
+      pillCls: "bg-indigo-50 text-indigo-800 border-indigo-300"
+    },
+    AI_SIMILE_OVERCLOSURE: {
+      axis: "B",
+      priority: 2,
+      axisTag: "比喻收束",
+      label: "比喻/拟物收束过密",
+      short: "比喻过密",
+      cls: "hl-AI_CLICHE",
+      pillCls: "bg-pink-50 text-pink-900 border-pink-300"
+    },
+    AI_BINARY_ANTITHESIS: {
+      axis: "B",
+      priority: 3,
+      axisTag: "对立骨架",
+      label: "二元对立修辞骨架偏密",
+      short: "二元对立",
+      cls: "hl-DE_NOMINAL",
+      pillCls: "bg-teal-50 text-teal-900 border-teal-300"
     }
   };
 
@@ -513,6 +540,9 @@
     REGIONAL_ERHUA: "REGIONAL_ERHUA",
     FINAL_TONE_REP: "FINAL_TONE_REP",
     METRONOME: "METRONOME",
+    CROSS_PARA_RHYTHM_ISO: "CROSS_PARA_RHYTHM_ISO",
+    AI_SIMILE_OVERCLOSURE: "AI_SIMILE_OVERCLOSURE",
+    AI_BINARY_ANTITHESIS: "AI_BINARY_ANTITHESIS",
     HIGH_AI_RHYTHM_WINDOW: "UID_FLAT"
   };
 
@@ -2219,6 +2249,11 @@
       v5Version: v5.version || "6.0.0",
       v5G2pBackend: v5.g2p_backend || "pypinyin",
       v5FocusGain: typeof v5.focus_gain === "number" ? v5.focus_gain : 0,
+      v5Subscores: v5.subscores || null,
+      v5ImplicitProsody: v5.implicit_prosody || null,
+      v5RhythmIso: v5.rhythm_isomorphism || null,
+      v5Closures: v5.closures || null,
+      v5AuthorDev: v5.author_deviation || null,
       v5Trajectory: v5.trajectory || null,
       v5AiAttribution: v5.ai_attribution || null,
       v5ScaleGate: v5.scale_gate || null,
@@ -2255,8 +2290,13 @@
       essay: "essay"
     };
     const useNeural = Boolean(document.getElementById("chkNeuralG2p") && document.getElementById("chkNeuralG2p").checked);
+    let savedAuthor = null;
     try {
-      const resp = await fetch("/api/audit-v6", {
+      const rawAp = global.localStorage && global.localStorage.getItem("tingfeng_author_profile_v1");
+      if (rawAp) savedAuthor = JSON.parse(rawAp);
+    } catch (_) {}
+    try {
+      const resp = await fetch("/api/audit-v7", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2266,7 +2306,8 @@
           scale_mode: "auto",
           engine: useNeural ? "neural" : "fast",
           suggest: true,
-          include_tokens: false
+          include_tokens: false,
+          author_profile: savedAuthor
         })
       });
       if (!resp.ok || seq !== v5ReqSeq) return;
@@ -2276,7 +2317,7 @@
       state.analysis = merged;
       const badge = document.getElementById("lexiconStatusBadge");
       if (badge) {
-        badge.textContent = `v${merged.v5Version} · ${merged.v5G2pBackend} · 熟识度负荷+反事实替换`;
+        badge.textContent = `v${merged.v5Version} · ${merged.v5G2pBackend} · 解耦音系+DTW同构+声纹`;
         badge.className = "hidden sm:inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200";
       }
       paintAnalysisView(merged);
@@ -2357,14 +2398,36 @@
             ? `篇章波形：${tj.state === "flatline" ? "⚠️匀速直线" : "自然起伏"} (段均σ=${tj.len_std}字 · 峰谷差${tj.peak_trough_len_delta}字)`
             : "篇章波形：≥3段激活";
         const attr = res.v5AiAttribution;
+        const sub = res.v5Subscores;
+        const imp = res.v5ImplicitProsody;
+        const iso = res.v5RhythmIso;
+        const clo = res.v5Closures;
+        const ad = res.v5AuthorDev;
+        const subTxt = sub ? `🎵 纯音系无标点=${sub.phon_only_similarity}% ｜ 标点断句=${sub.punct_rhythm_similarity}%` : "";
+        const impTxt = imp && imp.pph_count ? `🌊 隐性#2PPh均${imp.pph_mean}字(CV=${imp.pph_cv})` : "";
+        const isoTxt = iso && iso.para_dtw_mean ? `🔁 跨段DTW=${iso.para_dtw_mean}` : "";
+        const cloTxt = clo ? `✨ 比喻=${clo.simile_any_p1k}/千字` : "";
+        const adTxt = ad
+          ? `<span class="px-1.5 py-0.5 rounded ${ad.verdict === "strong_drift" ? "bg-rose-100 text-rose-800 font-bold" : ad.verdict === "mild_drift" ? "bg-amber-100 text-amber-900 font-semibold" : "bg-emerald-100 text-emerald-800 font-semibold"}">🧬 声纹偏离 ${ad.deviation_sigma}σ (${esc(ad.verdict_zh)})</span>`
+          : "";
         const drvTxt =
           attr && attr.top_drivers && attr.top_drivers.length
-            ? `🔍 节律主推手：${attr.top_drivers
+            ? `🔍 主推手：${attr.top_drivers
                 .slice(0, 2)
                 .map((d) => `${d.label}(${d.contrib_logit >= 0 ? "+" : ""}${d.contrib_logit})`)
                 .join(" · ")}`
             : "";
-        ribbon.innerHTML = `<span>📈 ${tjTxt}</span>${drvTxt ? `<span>${esc(drvTxt)}</span>` : ""}<span>📊 句尾惊异差 ΔS=${fgTxt}</span>`;
+        ribbon.innerHTML = [
+          adTxt,
+          subTxt ? `<span>${esc(subTxt)}</span>` : "",
+          `<span>📈 ${esc(tjTxt)}</span>`,
+          impTxt ? `<span>${esc(impTxt)}</span>` : "",
+          isoTxt ? `<span>${esc(isoTxt)}</span>` : "",
+          cloTxt ? `<span>${esc(cloTxt)}</span>` : "",
+          drvTxt ? `<span>${esc(drvTxt)}</span>` : ""
+        ]
+          .filter(Boolean)
+          .join("");
         ribbon.classList.remove("hidden");
       }
     } else {
@@ -2710,7 +2773,7 @@
           ? "view-tab px-3 py-1.5 rounded-md text-xs font-semibold bg-white text-zinc-900 shadow-2xs transition"
           : "view-tab px-3 py-1.5 rounded-md text-xs font-semibold text-zinc-600 hover:text-zinc-900 transition";
     });
-    ["action", "highlight", "details", "triage"].forEach((k) => {
+    ["action", "highlight", "details", "author", "triage"].forEach((k) => {
       const pel = document.getElementById("panel" + k.charAt(0).toUpperCase() + k.slice(1));
       if (pel) pel.classList.toggle("hidden", k !== t);
     });
@@ -3013,6 +3076,63 @@
       renderAll();
       showToast("已恢复默认基线参数");
     };
+
+    // Author Voice Fingerprint Builder & Clear (v7.0)
+    const authorBox = document.getElementById("authorVoiceStatusBox");
+    const renderAuthorStatus = () => {
+      if (!authorBox) return;
+      try {
+        const raw = global.localStorage && global.localStorage.getItem("tingfeng_author_profile_v1");
+        if (!raw) {
+          authorBox.innerHTML = "尚未建立个人声纹。建立后将自动保存在本机浏览器中，并在每次审校时独立输出「作者声纹偏离度」。";
+          return;
+        }
+        const ap = JSON.parse(raw);
+        const f = ap.features || {};
+        authorBox.innerHTML = `<div class="space-y-1.5">
+          <div class="font-bold text-emerald-900">✅ 已启用个人声纹：${esc(ap.author_name || "MyVoice")}（参考 ${ap.reference_count || 0} 篇 / ${ap.total_reference_hanzi || 0} 字）</div>
+          <div class="text-[11px] font-mono text-zinc-600 flex flex-wrap gap-x-3 gap-y-0.5">
+            <span>叙述均长=${f.narr_avg ? f.narr_avg.mean.toFixed(1) : "--"}字</span>
+            <span>CV=${f.cv ? f.cv.mean.toFixed(2) : "--"}</span>
+            <span>轻声=${f.t5_pct ? f.t5_pct.mean.toFixed(1) : "--"}%</span>
+            <span>跨段DTW=${f.para_dtw_mean ? f.para_dtw_mean.mean.toFixed(3) : "--"}</span>
+            <span>比喻密度=${f.simile_any_p1k ? f.simile_any_p1k.mean.toFixed(2) : "--"}/千字</span>
+          </div>
+        </div>`;
+      } catch (_) {}
+    };
+    renderAuthorStatus();
+    const buildAuthorBtn = document.getElementById("buildAuthorVoiceBtn");
+    if (buildAuthorBtn) {
+      buildAuthorBtn.onclick = async () => {
+        const raw = (document.getElementById("authorRefInput") || {}).value || "";
+        if (!raw.trim()) return showToast("请先粘贴至少 2 篇参考章节（用 === 分隔）");
+        try {
+          const resp = await fetch("/api/author-profile/build", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ raw, author_name: "我的声纹", profile: "novel" })
+          });
+          const data = await resp.json();
+          if (!resp.ok || data.error) return showToast(data.error || "建立声纹失败");
+          if (global.localStorage) global.localStorage.setItem("tingfeng_author_profile_v1", JSON.stringify(data));
+          renderAuthorStatus();
+          renderAll();
+          showToast(`已建立个人声纹（${data.reference_count} 篇），已自动对比当前草稿`);
+        } catch (err) {
+          showToast("请求失败，请确认本地服务端已启动");
+        }
+      };
+    }
+    const clearAuthorBtn = document.getElementById("clearAuthorVoiceBtn");
+    if (clearAuthorBtn) {
+      clearAuthorBtn.onclick = () => {
+        if (global.localStorage) global.localStorage.removeItem("tingfeng_author_profile_v1");
+        renderAuthorStatus();
+        renderAll();
+        showToast("已清除本地作者声纹");
+      };
+    }
 
     // Tabs & Direct Actions
     document.querySelectorAll(".view-tab").forEach((b) => {

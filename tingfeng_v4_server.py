@@ -835,6 +835,9 @@ async def handle_audit_v5(request: web.Request) -> web.Response:
         theta_override = payload.get("theta_override")
         if theta_override is not None and not isinstance(theta_override, dict):
             theta_override = None
+        author_profile = payload.get("author_profile")
+        if author_profile is not None and not isinstance(author_profile, dict):
+            author_profile = None
         loop = asyncio.get_running_loop()
         res = await loop.run_in_executor(
             None,
@@ -847,6 +850,7 @@ async def handle_audit_v5(request: web.Request) -> web.Response:
                 engine=engine,
                 theta_override=theta_override,
                 suggest_counterfactuals=suggest,
+                author_profile=author_profile,
             ),
         )
         res["repair_prompt"] = tg.format_repair_prompt(res)
@@ -888,6 +892,38 @@ async def handle_acoustic_pause(request: web.Request) -> web.Response:
         return web.json_response({"error": str(exc)}, status=500)
 
 
+async def handle_author_build(request: web.Request) -> web.Response:
+    try:
+        import tingfeng_author as ta  # type: ignore
+        payload = await request.json()
+        texts = payload.get("texts")
+        if not isinstance(texts, list):
+            raw = str(payload.get("raw", ""))
+            texts = [x.strip() for x in re.split(r"\r?\n\s*={3,}\s*\r?\n", raw) if x.strip()]
+        name = str(payload.get("author_name", "MyVoice")).strip() or "MyVoice"
+        profile = str(payload.get("profile", "novel"))
+        loop = asyncio.get_running_loop()
+        res = await loop.run_in_executor(None, lambda: ta.build_author_profile(texts, author_name=name, profile=profile))
+        return web.json_response(res)
+    except Exception as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+
+
+async def handle_author_compare(request: web.Request) -> web.Response:
+    try:
+        import tingfeng_author as ta  # type: ignore
+        payload = await request.json()
+        text = str(payload.get("text", ""))
+        ap = payload.get("author_profile")
+        if not isinstance(ap, dict):
+            return web.json_response({"error": "缺少 author_profile JSON 对象"}, status=400)
+        loop = asyncio.get_running_loop()
+        res = await loop.run_in_executor(None, lambda: ta.compare_to_author(text, ap))
+        return web.json_response(res)
+    except Exception as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+
+
 async def handle_index(request: web.Request) -> web.StreamResponse:
     idx_path = ROOT_DIR / "index.html"
     if not idx_path.exists():
@@ -901,6 +937,9 @@ def create_app() -> web.Application:
     app.router.add_get("/health", handle_health)
     app.router.add_post("/api/audit-v5", handle_audit_v5)
     app.router.add_post("/api/audit-v6", handle_audit_v5)
+    app.router.add_post("/api/audit-v7", handle_audit_v5)
+    app.router.add_post("/api/author-profile/build", handle_author_build)
+    app.router.add_post("/api/author-profile/compare", handle_author_compare)
     app.router.add_post("/api/triage-comments", handle_triage_comments)
     app.router.add_post("/api/acoustic-pause", handle_acoustic_pause)
     app.router.add_post("/api/syntax-probe", handle_syntax_probe)

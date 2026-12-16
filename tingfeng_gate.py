@@ -36,7 +36,7 @@ except ImportError:
     Style = None
     HAS_PYPINYIN = False
 
-__version__ = "6.2.0"
+__version__ = "7.0.0"
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent
 BUNDLE_PATH = ROOT_DIR / "aishell_hc3_bundle.json"
@@ -1347,6 +1347,7 @@ def audit_prosody(
     engine: str = "fast",
     theta_override: Optional[Dict[str, Any]] = None,
     suggest_counterfactuals: bool = False,
+    author_profile: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     prof = PROFILES.get(profile, PROFILES["novel"])
     locked = list(locked_terms or [])
@@ -1370,6 +1371,11 @@ def audit_prosody(
             "theta_name": theta_name, "pass": True, "profile": profile, "profile_name": prof["name"],
             "total_hanzi": 0, "paragraphs_count": 0, "fluency_score": 100, "ai_risk": 0, "ai_similarity": 0,
             "focus_gain": 0.0,
+            "subscores": {"phon_only_similarity": 0, "punct_rhythm_similarity": 0, "discourse_func_similarity": 0},
+            "implicit_prosody": {"pph_count": 0, "pph_mean": 0.0, "pph_cv": 0.0, "pw_coverage": 0.0, "punct_pph_ratio": 1.0},
+            "rhythm_isomorphism": {"narration_multi_clause_paras": 0, "para_dtw_mean": 0.0, "near_dup_ratio": 0.0, "isomorphic_clusters": []},
+            "closures": {"narration_paragraphs": 0, "closure_distribution": {}, "simile_any_count": 0, "simile_any_p1k": 0.0, "simile_end_p1k": 0.0, "binary_count": 0, "binary_p1k": 0.0, "solo_short_ratio": 0.0},
+            "author_deviation": None,
             "ai_attribution": {"top_drivers": [], "top_protectors": [], "paragraph_hotspots": []},
             "trajectory": {"state": "short_sample", "valid_paragraphs": 0, "len_std": 0.0, "t4_std": 0.0, "peak_trough_len_delta": 0.0, "points": []},
             "scale_gate": {"mode": scale_mode, "window_active": False, "min_window_han": prof["min_window_han"]},
@@ -1513,6 +1519,99 @@ def audit_prosody(
         else:
             all_telemetry.append(ai_item)
 
+    # v7.0 Decoupled Subscores, Implicit #2 PPh Prosody, Cross-Paragraph DTW Isomorphism & Closure Taxonomy
+    import tingfeng_rhythm_v7 as rv7  # type: ignore
+
+    active_lr = lr_override if lr_override is not None else _ensure_bundle()["PROSODIC_LR_MODEL"]
+    subscores = rv7.compute_decoupled_subscores(
+        global_res["feature_contributions"], float(active_lr["intercept"])
+    )
+    para_items_v7 = [(i, ln, p_txt) for i, (ln, p_txt) in enumerate(paras, start=1)]
+    narr_only_txt = "\n".join(
+        p_txt for _, _, p_txt in para_items_v7
+        if not (p_txt.startswith("“") and p_txt.endswith("”")) and not (p_txt.startswith("「") and p_txt.endswith("」"))
+    )
+    implicit_prosody = rv7.analyze_implicit_prosody(narr_only_txt or joined, _PW_SET)
+    rhythm_isomorphism = rv7.detect_rhythm_isomorphism(para_items_v7)
+    closures = rv7.analyze_closures(para_items_v7, global_res["total_hanzi"])
+
+    # Emit pinpointable v7.0 structural rhythm warnings
+    for clu in rhythm_isomorphism.get("isomorphic_clusters", [])[:1]:
+        p_list = "/".join(f"P{p}" for p in clu["paras"][:5])
+        cad_ex = "｜".join(clu["sample_cadences"][:3])
+        p0 = clu["paras"][0]
+        iso_item = {
+            "severity": "soft" if window_active else "telemetry",
+            "code": "CROSS_PARA_RHYTHM_ISO",
+            "track": "narration",
+            "scale": "window",
+            "para": p0,
+            "line": clu["lines"][0],
+            "start": 0,
+            "end": min(32, len(para_text_map.get(p0, ""))),
+            "snippet": (para_text_map.get(p0, "")[:32] + "…") if para_text_map.get(p0) else "",
+            "hotspot_paras": clu["paras"][:5],
+            "reason": f"跨段落节奏轮廓高度同构：{p_list} 共 {clu['count']} 段虽内容不同，但采用了近乎一致的分句长短节拍（{cad_ex}字）",
+            "fix": f"挑出 {p_list} 中的一两段合并短句或拆长句，打破跨段固定节拍模板。",
+            "cog_load": 1.12,
+            "familiarity_discounted": False,
+        }
+        if window_active:
+            all_soft.append(iso_item)
+        else:
+            all_telemetry.append(iso_item)
+
+    if closures["simile_any_p1k"] >= 1.20 and closures["simile_any_count"] >= 3:
+        first_hit = closures["simile_hits"][0]
+        p_tags = "/".join(f"P{h['para']}" for h in closures["simile_hits"][:4])
+        sim_item = {
+            "severity": "soft" if window_active else "telemetry",
+            "code": "AI_SIMILE_OVERCLOSURE",
+            "track": "narration",
+            "scale": "window",
+            "para": first_hit["para"],
+            "line": first_hit["line"],
+            "start": first_hit["start"],
+            "end": first_hit["end"],
+            "snippet": first_hit["snippet"],
+            "hotspot_paras": sorted({h["para"] for h in closures["simile_hits"][:5]}),
+            "reason": f"比喻/拟物收束过密（{closures['simile_any_count']} 处，{closures['simile_any_p1k']}/千字，段尾比喻 {closures['simile_end_p1k']}/千字；分布：{p_tags}）",
+            "fix": "删去半数“像某种/像一块/像是一枚……”式装饰比喻，直接落回具体动作或感官事实。",
+            "cog_load": 1.18,
+            "familiarity_discounted": False,
+        }
+        if window_active:
+            all_soft.append(sim_item)
+        else:
+            all_telemetry.append(sim_item)
+
+    if closures["binary_count"] >= 2 and closures["binary_p1k"] >= 0.35:
+        b0 = closures["binary_hits"][0]
+        bin_item = {
+            "severity": "soft" if window_active else "telemetry",
+            "code": "AI_BINARY_ANTITHESIS",
+            "track": "narration",
+            "scale": "window",
+            "para": b0["para"],
+            "line": b0["line"],
+            "start": b0["start"],
+            "end": b0["end"],
+            "snippet": b0["snippet"],
+            "reason": f"二元对立修辞骨架偏密（{closures['binary_count']} 处，{closures['binary_p1k']}/千字，如「{b0['snippet']}」）",
+            "fix": "改用直接陈述替代“不是A，而是/更像是B”或“说不上A，但B”式对称收束。",
+            "cog_load": 1.05,
+            "familiarity_discounted": False,
+        }
+        if window_active:
+            all_soft.append(bin_item)
+        else:
+            all_telemetry.append(bin_item)
+
+    author_deviation = None
+    if author_profile is not None:
+        import tingfeng_author as ta  # type: ignore
+        author_deviation = ta.compare_to_author(joined, author_profile)
+
     # Optional Counterfactual Minimal-Edit Candidate Search (actually re-scored & verified in-memory!)
     if suggest_counterfactuals:
         try:
@@ -1548,6 +1647,11 @@ def audit_prosody(
         "ai_risk": global_res["ai_risk"],
         "ai_similarity": global_res["ai_risk"],
         "ci_half_width": global_res["ci_half_width"],
+        "subscores": subscores,
+        "implicit_prosody": implicit_prosody,
+        "rhythm_isomorphism": rhythm_isomorphism,
+        "closures": closures,
+        "author_deviation": author_deviation,
         "ai_attribution": ai_attribution,
         "trajectory": trajectory,
         "scale_gate": {
@@ -1583,11 +1687,17 @@ def format_markdown(res: Dict[str, Any], source_label: str = "") -> str:
     sg = res.get("scale_gate", {})
     tr = res.get("tracks", {})
     traj = res.get("trajectory", {})
+    sub = res.get("subscores", {})
+    imp = res.get("implicit_prosody", {})
+    clo = res.get("closures", {})
+    ad = res.get("author_deviation")
+    author_str = f" · 作者声纹偏离 **{ad['deviation_sigma']:.2f}σ ({ad['verdict_zh']})**" if ad else ""
     lines = [
-        f"# 听风 v{res.get('version', __version__)} 声韵审校报告 {badge}" + (f" · `{source_label}`" if source_label else ""),
+        f"# 听风 v{res.get('version', __version__)} 声韵与计算文体审校报告 {badge}" + (f" · `{source_label}`" if source_label else ""),
         f"- **档位**：{res.get('profile_name', res['profile'])} · **G2P**：`{res.get('g2p_backend', 'pypinyin')}` · **体量**：{res['total_hanzi']} 字 / {res['paragraphs_count']} 段（叙述 {tr.get('narration',{}).get('hanzi',0)} 字均 {tr.get('narration',{}).get('avg_len',0)}｜对白 {tr.get('dialogue',{}).get('hanzi',0)} 字均 {tr.get('dialogue',{}).get('avg_len',0)}）",
         f"- **尺度门禁**：{sg.get('note', '')}",
-        f"- **总指标**：顺口度 **{res['fluency_score']}/100** · AI 节律相似度 **{res['ai_risk']}%{ci}** · 篇章波形 `{traj.get('state','short_sample')}` (σ_len={traj.get('len_std',0)}, 极差={traj.get('peak_trough_len_delta',0)}) · 句尾惊异差 ΔS={res.get('focus_gain', 0):+.2f} bits (中性遥测)",
+        f"- **三轴总指标**：顺口度 **{res['fluency_score']}/100** · AI 节律相似度 **{res['ai_risk']}%{ci}**（纯音系无标点 `{sub.get('phon_only_similarity',0)}%`｜标点断句 `{sub.get('punct_rhythm_similarity',0)}%`）{author_str}",
+        f"- **v7 结构指标**：去标点隐性 `#2 PPh` 均长 `{imp.get('pph_mean',0)}`字 (CV=`{imp.get('pph_cv',0)}`) · 跨段 DTW=`{res.get('rhythm_isomorphism',{}).get('para_dtw_mean',0)}` · 比喻密度 `{clo.get('simile_any_p1k',0)}/千字` · 篇章波形 `{traj.get('state','short_sample')}` (σ_len={traj.get('len_std',0)})",
         f"- **门禁结果**：硬伤 **{res['hard_fail_count']}** 处 · 软提示 **{res['soft_warning_count']}** 处 · 窗口遥测 **{res.get('window_telemetry_count', 0)}** 处",
     ]
     if res["hard_fails"]:
@@ -1640,6 +1750,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--locked", default="", help="逗号分隔的专名/人名/术语白名单（《书名》自动锁定）")
     parser.add_argument("--project-json", default="", help="可选：只读读取外部 JSON 中的显式角色/专名白名单")
     parser.add_argument("--theta-json", default="", help="可选：加载符合 paired_protocol=true 的 12 维 θ_genre 参数包")
+    parser.add_argument("--author-profile", default="", help="可选：加载 tingfeng_author.py 生成的个人声纹 JSON 计算风格偏离度")
     parser.add_argument("--scale-mode", choices=["auto", "beat_only", "window_force"], default="auto", help="多尺度门禁模式")
     parser.add_argument("--format", choices=["json", "md", "prompt"], default="md", help="输出格式 (json/md/prompt)")
     parser.add_argument("--strict", action="store_true", help="严格模式：存在 soft_warnings 也返回非零退出码")
@@ -1658,6 +1769,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     theta_override = None
     if args.theta_json:
         theta_override = json.loads(pathlib.Path(args.theta_json).read_text(encoding="utf-8"))
+    author_profile = None
+    if args.author_profile:
+        author_profile = json.loads(pathlib.Path(args.author_profile).read_text(encoding="utf-8"))
 
     res = audit_prosody(
         raw,
@@ -1669,6 +1783,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         engine=args.engine,
         theta_override=theta_override,
         suggest_counterfactuals=args.suggest,
+        author_profile=author_profile,
     )
 
     if args.format == "json":

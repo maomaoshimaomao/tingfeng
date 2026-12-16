@@ -1,22 +1,25 @@
-# 听风 (TingFeng) v6.2 — 中文声韵与默读韵律诊断台 / 轻量机械门禁
+# 听风 (TingFeng) v7.0 — 中文声韵、多尺度韵律结构与作者声纹计算文体学系统
 
-**听风 (TingFeng) v6.2** 是一套零 LLM、毫秒级（~54 ms / 千字）、基于实验语音学与心理语言学实证数据的中文声韵与默读节奏审校系统，提供 **Python CLI / 模块门禁**、**Axis B 可解释特征与段落归因**、**语法安全反事实替换**、**可选 g2pW 神经多音字钩子 & 声学停顿探针**、**三层评论/时间线边界筛查** 与 **本地单源 Web 诊断台（结果 → 诊断 → 怎么修）**。
+**听风 (TingFeng) v7.0** 是一套零 LLM、毫秒级的中文计算文体学与默读韵律诊断系统，现已形成三条相互独立的可解释主轴：
+- **轴 1 · 生理/默读顺口度 (`0–100`)**：这段文字读起来是否自然、有无客观发声与回视硬伤？
+- **轴 2 · AI 节律相似度与结构诊断 (`%` + 解耦子分)**：将**标点免疫纯音系子分**、**显性标点断句子分**、**去标点隐性 `#2 PPh` 韵律短语**、**跨段落 DTW 节奏同构**与**句尾/段落比喻与二元对立收束**拆层可解释呈现。
+- **轴 3 · 作者个人声纹偏离度 (`σ`)**：支持从作者本人的历史章节建立 12 维韵律与结构声纹基线，独立回答“这段文字是否还像这位作者自己写的”。
 
 ---
 
-## v6.2 安全修复与核心能力
+## v7.0 核心架构升级
 
-1. **全链路锁定保护 + 前端精确偏移替换（P0-4）**：
-   - 在 `add_issue()` 层统一拦截命中《书名》或自定义 `--locked` 锁定区的词级/音系告警，杜绝锁定穿透；
-   - 前端一键替换改用原文绝对偏移 `(absStart, absEnd)` + 文本版本号 + 原片段校验 + 锁定区二次拦截，杜绝误改全文首个同名片段。
-2. **语法安全反事实替换（P0-1）**：
-   - 取消对「进行 / 予以 / 作出」等形式动词的正则盲删（避免把「作出了一个艰难的决定」删成无谓语病句）；仅保留经语法安全约束的音系词项替换，并增加防 AI 节律相似度劣化约束。
-3. **Axis B 可解释归因贯通（P0-2）**：
-   - 将全篇 `AI 节律相似度` 按 12 维线性逻辑回归精确分解为 `ai_attribution.top_drivers`（主推手特征与 logit 贡献）与 `ai_attribution.paragraph_hotspots`（具体优先排查段落与改法），让 `HIGH_AI_RHYTHM_WINDOW` 直接指向具体段落而非停在 `para=0`。
-4. **严格的 `θ_genre` 参数包校验与诚实表述（P0-5）**：
-   - `validate_theta_package()` 机械强制校验 `paired_protocol == true`、12 维 `features` 严格顺序一致、`stds > 1e-6`（防除零）、`cv_folds >= 5` 及 `delta_auc >= 0.005`；
-   - 修正 `ci_half_width` 不再在大样本下伪归零，并统一正名为**「AI 节律相似度」**（非已校准后验概率）。
-5. **Aylett & Turk 熟识度加权 (`cog_load`) + 句尾虚壳 (`TAIL_FOCUS_WEAK`) + 宏观波形 (`MACRO_FLATLINE_TRAJECTORY`) + 6 档声场 + 可选 `edge-tts` WordBoundary `#2 PPh` 探针 + 独立三层评论筛查 (`tingfeng_triage.py`)**。
+1. **标点免疫纯音系解耦 + 去标点隐性 `#1 PW / #2 PPh` 韵律边界**（[tingfeng_rhythm_v7.py](tingfeng_rhythm_v7.py)）：
+   - 将 Axis B 明确解耦为 `phon_only_similarity`（标点免疫纯音系+声调+UID，删半数逗号几乎零漂移）、`punct_rhythm_similarity`（显性逗号句长）与 `discourse_func_similarity`（虚词语体）；
+   - 在无标点纯汉字流上按词汇凝聚度 (`#1 PW`) 与封闭类语法枢纽估算隐性 `#2 PPh` 默读分组 (`pph_mean` / `pph_cv` / `punct_pph_ratio`)。
+2. **多尺度跨段落节奏同构检测 (`CROSS_PARA_RHYTHM_ISO`)**：
+   - 计算叙述段落归一化分句长度轮廓的成对 DTW 距离矩阵，采用无链式漂移的中心团簇聚类，精准指出“内容不同但共用同一套长短句节奏模板”的段落群（11 部出版作品误报率 `1/11`）。
+3. **段落/句尾闭合与前沿 LLM 风格惯性分类**：
+   - 专门捕捉现代前沿大模型在小说续写中“零声韵硬伤、过度流畅”却暴露机械感的深层结构特征：`AI_SIMILE_OVERCLOSURE`（密集装饰性比喻/拟物收束）与 `AI_BINARY_ANTITHESIS`（“不是A，更像是B / 说不上A，但B”对称二元对立骨架）。
+4. **作者个人声纹基线与偏离度引擎**（[tingfeng_author.py](tingfeng_author.py)）：
+   - 仅需 ≥2 篇作者历史章节即可建立 12 维个人声纹 JSON（叙述分句均长、CV、nPVI、轻声/去声、语气词、比喻密度、段尾比喻、二元对立、跨段 DTW、段间波形 σ、去标点隐性 `#2 PPh` 变异度），输出综合偏离度 `σ` 与 Top-4 漂移维度解释；Web 端提供独立 **「🧬 作者声纹」** 页签并持久化至浏览器本地。
+5. **继承 v6.2 全部安全门禁与工程底座**：
+   - 全链路锁定保护（《书名》与 `--locked` 零穿透）+ 前端绝对偏移 `(absStart, absEnd)` 精确替换 + 语法安全反事实替换 + Axis B 12 维特征与段落归因 + 严格 `validate_theta_package()` 参数包准入 + 可选 `edge-tts` WordBoundary 声学停顿探针 + 独立三层评论筛查。
 
 ---
 
@@ -79,6 +82,12 @@ python tingfeng_gate.py chapter01.md --profile novel --theta-json my_paired_thet
 # 直接生成最小侵入返修 Prompt
 python tingfeng_gate.py chapter01.md --profile novel --suggest --format prompt
 
+# 建立个人作者声纹基线（传入 >=2 篇历史章节）
+python tingfeng_author.py build ch01.txt ch02.txt ch03.txt --name MyVoice --out my_voice.json
+
+# 挂载个人声纹进行全套 v7.0 审校（顺口度 + 解耦 AI 相似度 + 跨段 DTW + 作者声纹偏离度）
+python tingfeng_gate.py draft.md --profile novel --author-profile my_voice.json --suggest --format md
+
 # 独立三层评论/账号时间线筛查
 python tingfeng_triage.py comments.txt --mode timeline
 ```
@@ -117,16 +126,18 @@ python -m unittest discover -s tests -v
 
 ```text
 .
-├── tingfeng_gate.py           # v6.0 单源音系与默读韵律主引擎（CLI + Python 模块）
-├── tingfeng_counterfactual.py # 反事实最小替换候选搜索与内存重算验证引擎
+├── tingfeng_gate.py           # v7.0 单源音系与计算文体学主引擎（CLI + Python 模块）
+├── tingfeng_rhythm_v7.py      # v7.0 解耦纯音系、隐性 #2 PPh 边界、跨段 DTW 同构与收束分类
+├── tingfeng_author.py         # v7.0 12 维作者个人声纹基线建模与偏离度引擎
+├── tingfeng_counterfactual.py # 语法安全反事实最小替换搜索与内存复验引擎
 ├── tingfeng_triage.py         # 独立三层评论/账号时间线来源边界诊断（L0/L1/L2）
-├── tingfeng_neural.py         # 可选神经多音字 G2P（g2pW / 词典锚定 g2pM）与声学停顿探针
-├── tingfeng_v4_server.py      # aiohttp 本地服务端（托管 UI + /api/audit-v6 /triage /acoustic-pause）
-├── index.html                 # 本地 Web 诊断台（6 档位 + 波形条 + 反事实一键替换 + 评论三层筛查）
-├── tingfeng_v4_engine.js      # 前端交互、高亮、红绿 Diff 与离线回退引擎
+├── tingfeng_neural.py         # 可选 g2pW 神经多音字钩子与 edge-tts WordBoundary 停顿探针
+├── tingfeng_v4_server.py      # aiohttp 本地服务端（托管 UI + /api/audit-v7 /author-profile /triage）
+├── index.html                 # 本地 Web 诊断台（三轴指标 + 作者声纹页签 + 反事实精确替换）
+├── tingfeng_v4_engine.js      # 前端交互、精确偏移替换、高亮、红绿 Diff 与离线回退引擎
 ├── aishell_hc3_bundle.json    # AISHELL-3 + HC3 实测声韵词表与回归参数（Python）
 ├── aishell_hc3_bundle.js      # 同源词表与回归参数（浏览器端）
-├── tests/test_tingfeng.py     # 16 项自包含单元测试套件
+├── tests/test_tingfeng.py     # 22 项自包含单元测试套件（覆盖 P0 防回归与 v7.0 全部模块）
 ├── requirements.txt
 └── LICENSE                    # MIT
 ```

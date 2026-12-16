@@ -239,5 +239,71 @@ class TestTingFengV6(unittest.TestCase):
         self.assertIn(r["g2p_backend"], ("g2pw-onnx", "pypinyin-fallback"))
 
 
+class TestTingFengV7(unittest.TestCase):
+    def test_v7_decoupled_phon_only_punctuation_invariance(self) -> None:
+        txt = "清晨薄雾散去，老人提着灯笼走出巷口，石阶上还留着昨夜细雨的湿痕，远处钟声缓缓传来。"
+        no_punct = txt.replace("，", "").replace("。", "")
+        r1 = tg.audit_prosody(txt, profile="novel", scale_mode="window_force")
+        r2 = tg.audit_prosody(no_punct, profile="novel", scale_mode="window_force")
+        self.assertIn("subscores", r1)
+        self.assertLess(abs(r1["subscores"]["phon_only_logit"] - r2["subscores"]["phon_only_logit"]), 0.08)
+
+    def test_v7_implicit_pph_without_punctuation(self) -> None:
+        raw = "他把昨天从旧书摊上买回来的那本泛黄旧书轻轻放在了靠窗的木桌上然后转身倒了一杯温水"
+        r = tg.audit_prosody(raw, profile="novel")
+        imp = r["implicit_prosody"]
+        self.assertGreaterEqual(imp["pph_count"], 4)
+        self.assertGreater(imp["pph_mean"], 4.0)
+
+    def test_v7_cross_para_dtw_isomorphism(self) -> None:
+        iso_txt = "\n".join([
+            "风停在门口，走廊里亮起昏黄的灯，他把那本沾满灰尘的旧笔记放回抽屉里，转身走向窗口。",
+            "雨落在檐下，屋子里浮起潮湿的气，她将那封写满批注的来信折进牛皮袋里，顺手关了台灯。",
+            "雾漫过院墙，石阶上积满湿冷的叶，我从那排积着薄灰的书架间抽出卷宗，低头翻到末页。",
+            "夜沉入河面，桥墩旁飘过微弱的光，人影沿着那段空荡荡的碎石坡慢慢下行，消失在巷口。",
+        ])
+        r = tg.audit_prosody(iso_txt, profile="novel", scale_mode="window_force")
+        self.assertTrue(r["rhythm_isomorphism"]["isomorphic_clusters"])
+        self.assertTrue(any(x["code"] == "CROSS_PARA_RHYTHM_ISO" for x in r["soft_warnings"]))
+
+    def test_v7_closure_simile_and_binary_antithesis(self) -> None:
+        ai_like = "\n".join([
+            "夕阳沉下去，天色像一块被水洗旧的绒布。",
+            "雨滴敲打石阶，啪嗒啪嗒，像某种不肯结束的节拍。",
+            "他站在门廊下，不是害怕，更像是一种不需要解释的迟疑。",
+            "走廊灯光落在地板上，像是一枚被时间收拢的硬币。",
+            "空气里浮起微尘，说不上难闻，但让人本能地放轻呼吸。",
+        ])
+        r = tg.audit_prosody(ai_like, profile="novel", scale_mode="window_force")
+        codes = {x["code"] for x in r["soft_warnings"]}
+        self.assertIn("AI_SIMILE_OVERCLOSURE", codes)
+        self.assertIn("AI_BINARY_ANTITHESIS", codes)
+
+    def test_v7_author_profile_build_and_compare(self) -> None:
+        import tingfeng_author as ta  # noqa: E402
+
+        p_a = "早晨出门的时候巷口还没多少人，早点摊支起蓝布棚子，油锅刚烧热就飘出一股葱花焦香。他顺手买了两个烧饼揣进怀里，踩着潮湿的石板路往车站走，沿途路过老邮局的红砖墙，墙根底下几只灰雀扑棱着翅膀飞上电线。"
+        p_b = "车厢里人不多，靠窗的木椅子还有些凉。他把书包搁在膝盖上，听着报站器沙哑地念出一个个熟悉站名，顺便把昨晚没看完的那页笔记翻出来核对了两行数字，窗外电线杆一根接一根往后退去，阳光斜斜切过玻璃。"
+        p_c = "中午下课铃响得比平时晚了半分钟，走廊里瞬间挤满端着饭盒往食堂冲的学生，脚步声杂乱地撞在白墙上。他没急着往前凑，先整理好桌角那叠草稿纸，才慢悠悠顺着楼梯扶手踱到一楼天井。"
+        p_d = "傍晚回家的路灯刚亮起头几盏，修车铺门口堆着两只漏气的旧轮胎，老板正弯腰拿扳手拧车轴。街角小卖部的收音机里传出模糊的天气预报，说明天午后可能有阵雨，他低头紧了紧帆布鞋带继续往巷子深处走。"
+        ref1 = "\n".join([p_a, p_b, p_c, p_d])
+        ref2 = "\n".join([p_b, p_c, p_d, p_a])
+        ref3 = "\n".join([p_c, p_d, p_a, p_b])
+
+        ap = ta.build_author_profile([ref1, ref2, ref3], author_name="SyntheticAuthor")
+        self.assertEqual(ap["schema"], "tingfeng_author_profile_v1")
+
+        r_same = tg.audit_prosody(ref1, profile="novel", author_profile=ap)
+        self.assertLessEqual(r_same["author_deviation"]["deviation_sigma"], 1.65)
+
+        drifted = "\n".join([
+            "暮色缓缓垂落，天幕像一块被岁月洗旧的深紫绒布，远处的灯火亮起来，像是某种不肯停歇的鼓点。他站在长街尽头，不是犹豫，更像是一种不需要解释的静默。",
+            "晚风掠过檐角，落叶打着旋儿贴住石阶，像是一枚被夜色收拢的硬币。街道空荡荡的，说不上冷清，但让人本能地放轻了脚步，像一块移动的调色盘。",
+            "橱窗玻璃映出模糊轮廓，像一层流动的玻璃罩住了整条小巷。时间仿佛在指尖缓慢凝固，不是遗憾，而是某种早已注定的回声，像三根被拧弯的软糖。",
+        ])
+        r_drift = tg.audit_prosody(drifted, profile="novel", author_profile=ap)
+        self.assertGreater(r_drift["author_deviation"]["deviation_sigma"], 2.0)
+
+
 if __name__ == "__main__":
     unittest.main()
