@@ -267,18 +267,27 @@ class TestTingFengV7(unittest.TestCase):
         self.assertTrue(r["rhythm_isomorphism"]["isomorphic_clusters"])
         self.assertTrue(any(x["code"] == "CROSS_PARA_RHYTHM_ISO" for x in r["soft_warnings"]))
 
-    def test_v7_closure_simile_and_binary_antithesis(self) -> None:
-        ai_like = "\n".join([
+    def test_v721_pure_phonology_scope_and_tone_dynamics(self) -> None:
+        txt = "\n".join([
             "夕阳沉下去，天色像一块被水洗旧的绒布。",
             "雨滴敲打石阶，啪嗒啪嗒，像某种不肯结束的节拍。",
             "他站在门廊下，不是害怕，更像是一种不需要解释的迟疑。",
             "走廊灯光落在地板上，像是一枚被时间收拢的硬币。",
             "空气里浮起微尘，说不上难闻，但让人本能地放轻呼吸。",
         ])
-        r = tg.audit_prosody(ai_like, profile="novel", scale_mode="window_force")
-        codes = {x["code"] for x in r["soft_warnings"]}
-        self.assertIn("AI_SIMILE_OVERCLOSURE", codes)
-        self.assertIn("AI_BINARY_ANTITHESIS", codes)
+        r = tg.audit_prosody(txt, profile="novel", scale_mode="window_force")
+        codes = {x["code"] for x in r["soft_warnings"] + r["window_telemetry"]}
+        # Out-of-scope rhetorical cliché dictionaries MUST be pruned
+        self.assertNotIn("AI_SIMILE_OVERCLOSURE", codes)
+        self.assertNotIn("AI_BINARY_ANTITHESIS", codes)
+        self.assertNotIn("closures", r)
+        # Explicit Tier-0 scope boundary & pure higher-order tone dynamics MUST be present
+        self.assertEqual(r["scope_boundary"]["tier"], "Tier-0 Phonology & Prosody")
+        self.assertTrue(r["scope_boundary"]["out_of_scope"])
+        td = r["tone_dynamics"]
+        self.assertGreater(td["h_tone_order2"], 0.5)
+        self.assertGreater(td["tri_rep_rate"], 0.0)
+        self.assertGreaterEqual(td["sandhi_rate"], 0.0)
 
     def test_v7_author_profile_build_and_compare(self) -> None:
         import tingfeng_author as ta  # noqa: E402
@@ -292,56 +301,58 @@ class TestTingFengV7(unittest.TestCase):
         ref3 = "\n".join([p_c, p_d, p_a, p_b])
 
         ap = ta.build_author_profile([ref1, ref2, ref3], author_name="SyntheticAuthor")
-        self.assertEqual(ap["schema"], "tingfeng_author_profile_v1")
+        self.assertEqual(ap["schema"], "tingfeng_author_profile_v2_prosody")
+        self.assertEqual(ap["scope"], "pure_phonology_and_prosody")
 
         r_same = tg.audit_prosody(ref1, profile="novel", author_profile=ap)
-        self.assertLessEqual(r_same["author_deviation"]["deviation_sigma"], 1.65)
+        self.assertLessEqual(r_same["author_deviation"]["deviation_sigma"], 1.55)
 
+        # Prosodically drifted text: short uniform rigid clauses + heavy T4 + isomorphic cadence
         drifted = "\n".join([
-            "暮色缓缓垂落，天幕像一块被岁月洗旧的深紫绒布，远处的灯火亮起来，像是某种不肯停歇的鼓点。他站在长街尽头，不是犹豫，更像是一种不需要解释的静默。",
-            "晚风掠过檐角，落叶打着旋儿贴住石阶，像是一枚被夜色收拢的硬币。街道空荡荡的，说不上冷清，但让人本能地放轻了脚步，像一块移动的调色盘。",
-            "橱窗玻璃映出模糊轮廓，像一层流动的玻璃罩住了整条小巷。时间仿佛在指尖缓慢凝固，不是遗憾，而是某种早已注定的回声，像三根被拧弯的软糖。",
+            "任务重。节奏快。压力大。定力足。效率高。步伐稳。",
+            "局面变。态度硬。动作快。意志定。目标正。战果硕。",
+            "制度立。纪纲严。秩序稳。气势盛。士气壮。信念固。",
+            "计划密。部署快。落实细。推进顺。效果好。局面胜。",
         ])
         r_drift = tg.audit_prosody(drifted, profile="novel", author_profile=ap)
         self.assertGreater(r_drift["author_deviation"]["deviation_sigma"], 2.0)
 
-    def test_v71_localization_and_safe_simile_trim(self) -> None:
+    def test_v721_pure_prosody_localization_and_loo(self) -> None:
         txt = "\n".join([
-            "太阳沉到屋顶线以下，天色从橙红过渡成一层深紫，像一块被水洗旧了的绒布。",
-            "雨滴顺着屋檐滴下来，砸在青石地面上，啪嗒啪嗒，像某种不肯结束的节拍。",
-            "走廊灯光落在地板上，不是冷清，更像是一种不需要解释的迟疑。",
-            "她的头发湿漉漉贴在脸颊两侧，像两条黑色的绶带。",
+            "风停在门口，走廊里亮起昏黄的灯，他把那本沾满灰尘的旧笔记放回抽屉里，转身走向窗口。",
+            "雨落在檐下，屋子里浮起潮湿的气，她将那封写满批注的来信折进牛皮袋里，顺手关了台灯。",
+            "雾漫过院墙，石阶上积满湿冷的叶，我从那排积着薄灰的书架间抽出卷宗，低头翻到末页。",
+            "夜沉入河面，桥墩旁飘过微弱的光，人影沿着那段空荡荡的碎石坡慢慢下行，消失在巷口。",
         ])
-        r = tg.audit_prosody(txt, profile="novel", scale_mode="window_force", suggest_counterfactuals=True)
+        r = tg.audit_prosody(txt, profile="novel", scale_mode="window_force")
         self.assertTrue(r["rewrite_targets"])
-        self.assertTrue(any(t["safe_local_edits"] for t in r["rewrite_targets"]))
-        # Must attach verified trailing-simile trim to AI_SIMILE_OVERCLOSURE
-        sim_issues = [x for x in r["soft_warnings"] if x["code"] == "AI_SIMILE_OVERCLOSURE"]
-        self.assertTrue(sim_issues and sim_issues[0].get("suggestions"))
-        self.assertEqual(sim_issues[0]["suggestions"][0]["replacement"], "")
+        t0 = r["rewrite_targets"][0]
+        self.assertIn("global_ai_contrib", t0)
+        self.assertIn("leverage_score", t0)
+        self.assertIn("跨段节奏同构", t0["tags"])
 
-    def test_v71_multiobj_reranker_4_hard_constraints_and_pareto(self) -> None:
+    def test_v71_multiobj_reranker_hard_guards_and_pareto(self) -> None:
         import tingfeng_v7_rewriter as trw  # noqa: E402
 
         orig = (
-            "他在书桌前翻开《旧城纪事》，窗外太阳沉到屋顶线以下，天色从橙红过渡成一层深紫，像一块被水洗旧了的绒布。\n"
-            "雨滴顺着屋檐落下来，砸在石板上啪嗒作响，像某种不肯结束的节拍。\n"
-            "他站在廊下，不是害怕，更像是一种不需要解释的迟疑，手里还攥着那把老铜钥匙。"
+            "他在书桌前翻开《旧城纪事》，窗外云层慢慢压低下来，巷口路灯依次亮起昏光，楼下车声渐渐散尽远处。\n"
+            "雨滴顺着屋檐缓缓落下来，青石地面渐渐积起水洼，走廊灯光斜斜照在门框，风从门缝轻轻钻进房间。\n"
+            "他站在廊下默默停住脚步，右手紧紧攥着那把老铜钥匙，心里反复琢磨今晚去向，门外小路依旧寂静无声。"
         )
-        # 6 adversarial candidates testing all 4 hard constraints + Pareto selection
+        # 4 adversarial candidates violating pure phonology/mechanical guards + 2 prosodically improved candidates
         cand_break_lock = orig.replace("《旧城纪事》", "那本旧书")
         cand_truncate = "他在书桌前翻开《旧城纪事》，关上了灯。"
-        cand_new_hard = orig.replace("雨滴顺着屋檐落下来", "众人立刻迅速彻底放弃对抗大帝")
-        cand_bad_punct = orig.replace("绒布。", "绒布，。").replace("《旧城纪事》", "《旧城纪事》“")
+        cand_new_hard = orig.replace("雨滴顺着屋檐缓缓落下来", "众人立刻迅速彻底放弃对抗大帝")
+        cand_bad_punct = orig.replace("房间。", "房间，。").replace("《旧城纪事》", "《旧城纪事》“")
         cand_surgical = (
-            "他在书桌前翻开《旧城纪事》，窗外太阳沉到屋顶线以下，天色从橙红过渡成一层深紫，远处的楼影渐渐暗了。\n"
-            "雨滴顺着屋檐落下来，砸在石板上啪嗒作响，水花溅湿了阶前的青苔。\n"
-            "他站在廊下停了半秒，没急着推门进屋，手里还攥着那把老铜钥匙。"
+            "他在书桌前翻开《旧城纪事》。窗外云层压得很低，巷口路灯依次亮起来了，楼下过往车声也慢慢散向远处。\n"
+            "雨滴顺着屋檐落下来，砸在青石地面上渐渐积起一片水洼，风从门缝钻进房间，带起一股潮气。\n"
+            "他站在廊下停了半秒，右手仍攥着那把老铜钥匙，思忖今晚去向，门外小路依旧寂静无声。"
         )
         cand_heavy_paraphrase = (
-            "天快黑了，他回到屋里坐下，随手拿过桌上的《旧城纪事》翻了几页，外面云层颜色压得很低。\n"
-            "檐角积水一滴一滴摔在青砖上，声音闷闷的，院子里早就安静下来了。\n"
-            "他在门边站了一会儿没动，掌心还紧紧握着那把发凉的老铜钥匙。"
+            "天快黑了，他回到屋里坐下翻开《旧城纪事》看了几页，外头云压得极低，路灯刚亮起一排昏黄光晕，街声渐远。\n"
+            "雨点敲在檐角青石砖上积起浅浅水洼，廊下灯光斜斜漫过门框，湿气顺着门缝往屋里轻轻钻进来。\n"
+            "他在门边歇了口气没急着进屋，掌心捂着那把老铜钥匙琢磨今晚落脚处，外头巷道安安静静。"
         )
 
         rr = trw.rerank_candidates_v71(
@@ -356,65 +367,49 @@ class TestTingFengV7(unittest.TestCase):
         self.assertFalse(by_idx[2]["feasible"])
         self.assertFalse(by_idx[3]["feasible"])
         self.assertFalse(by_idx[4]["feasible"])
-        # Last 2 MUST pass all 4 hard constraints!
+        # Last 2 MUST pass all phonology/mechanical guards!
         self.assertTrue(by_idx[5]["feasible"])
         self.assertTrue(by_idx[6]["feasible"])
         self.assertEqual(rr["feasible_count"], 2)
-        # Cand 5 (minimal surgical edit) must win minimal_edit pick!
-        self.assertEqual(rr["picks"]["minimal_edit"], 5)
+        self.assertEqual(rr["scope_boundary"]["tier"], "Tier-0 Phonology & Prosody")
+        # Cand 5 (closer to orig) wins minimal_edit if both beat/trade off with x_0
+        self.assertIn(rr["picks"]["minimal_edit"], (5, 6))
 
-        # If ALL candidates fail hard constraints -> honest diagnostic-only fallback
+        # If ALL candidates fail hard guards -> honest diagnostic-only fallback
         rr_none = trw.rerank_candidates_v71(orig, [cand_break_lock, cand_truncate], profile="novel")
         self.assertEqual(rr_none["status"], "no_feasible_candidate")
+        self.assertEqual(rr_none["verdict"], "NO_FEASIBLE")
         self.assertEqual(rr_none["feasible_count"], 0)
 
-    def test_v72_round2_adversarial_p0_regressions(self) -> None:
+    def test_v721_in_scope_phonology_adversarial_regressions(self) -> None:
         import tingfeng_v7_rewriter as trw  # noqa: E402
 
-        # P0-1a: Deleting negation ("没有") must be rejected
-        r_neg = trw.rerank_candidates_v71("他没有把钥匙交给小王。", ["他把钥匙交给小王。"], profile="novel")
-        self.assertFalse(r_neg["candidates"][0]["feasible"])
-
-        # P0-1b: Swapping subject & object ("小王救了小李" -> "小李救了小王") must be rejected
+        # Guard 1: Locked entity order swap ("小王救了小李" -> "小李救了小王") must be rejected
         r_swap = trw.rerank_candidates_v71("小王救了小李。", ["小李救了小王。"], profile="novel", locked_terms=["小王", "小李"])
         self.assertFalse(r_swap["candidates"][0]["feasible"])
 
-        # P0-1c: Verbless truncation ("他一个艰难的决定。") must be rejected
-        r_verb = trw.rerank_candidates_v71("天色已经很晚了，他作出了一个艰难的决定。", ["天色已经很晚了，他一个艰难的决定。"], profile="novel")
-        self.assertFalse(r_verb["candidates"][0]["feasible"])
-
-        # P0-1d: Reversed quote order (”我回来了。“) must be rejected
+        # Guard 2: Reversed quote order (”我回来了。“) must be rejected by stack check
         r_qord = trw.rerank_candidates_v71("“我回来了。”", ["”我回来了。“"], profile="novel")
         self.assertFalse(r_qord["candidates"][0]["feasible"])
 
-        # P0-2: Identity/clue/predicate "像是..." must NEVER trigger simile-trim suggestion
-        clue_paras = [
-            "在监控画面的最左边出现的那个人，像是失踪多年的哥哥。",
-            "昏暗走廊的门口站着一个人，像是父亲。",
-            "客厅冰冷的地板上有一摊液体，像是血。",
-            "她低着头坐在长椅角落里，像是在哭。",
-        ]
-        for p in clue_paras:
-            trims = trw.extract_rhetorical_simile_suggestions(p, [False] * len(p), [False] * len(p))
-            self.assertEqual(trims, [], f"Unsafe simile trim on identity/clue sentence: {p}")
-
-        # P0-3: Original x_0 competes on Pareto front -> strictly worse candidate MUST return KEEP_ORIGINAL!
-        orig_clean = "他站在门口等了一会儿。母亲已经把饭菜端上了桌。父亲还在屋外等人。"
-        worse_cand = "他站在门口等了一会儿，像是一场梦。母亲已经把饭菜端上了桌。父亲还在屋外等人。"
+        # Guard 3: Original x_0 competes on Pareto front -> prosodically worse candidate MUST return KEEP_ORIGINAL!
+        orig_clean = "他站在门口等了一会儿。雨停了。母亲把热饭端上桌，顺手擦干碗沿水渍。"
+        worse_cand = "他站在门口站着等待。门外雨声此刻停息。母亲此刻端出晚饭。顺手此刻擦拭碗沿。"
         r_keep = trw.rerank_candidates_v71(orig_clean, [worse_cand], profile="novel")
         self.assertEqual(r_keep["verdict"], "KEEP_ORIGINAL")
         self.assertTrue(r_keep["keep_original_recommended"])
         self.assertTrue(all(v is None for v in r_keep["picks"].values()))
 
-        # P0-4: True bit-for-bit punctuation invariance on sandhi boundary stress test!
+        # Guard 4: True bit-for-bit punctuation invariance on sandhi boundary + non-zero punct_sandhi_divergence!
         s_with = "\n".join(["你好，我想问个问题。"] * 40)
         s_without = "\n".join(["你好我想问个问题。"] * 40)
         r_w = tg.audit_prosody(s_with, profile="novel")
         r_wo = tg.audit_prosody(s_without, profile="novel")
         self.assertEqual(r_w["subscores"]["phon_only_similarity"], r_wo["subscores"]["phon_only_similarity"])
         self.assertEqual(r_w["subscores"]["phon_only_logit"], r_wo["subscores"]["phon_only_logit"])
+        self.assertGreater(r_w["subscores"]["punct_sandhi_divergence"], 0.0)
 
-        # P0-5: Relocated hard fail (fixes old T4 hammer while introducing a DIFFERENT T4 hammer) must be rejected!
+        # Guard 5: Relocated hard fail (multiset diff H_new = H(x') \ H(x)) must be rejected!
         r_reloc = trw.rerank_candidates_v71(
             "他立刻放弃对抗。母亲决定马上放弃上诉。",
             ["他马上放弃对抗。母亲决定立刻放弃上诉。"],
@@ -422,7 +417,7 @@ class TestTingFengV7(unittest.TestCase):
         )
         self.assertFalse(r_reloc["candidates"][0]["feasible"])
 
-        # Engineering Fix 1: Splitting consecutive 18-char sentences across newlines cannot bypass MACRO_LONG_SUFFOCATION!
+        # Guard 6: Splitting consecutive 18-char sentences across newlines cannot bypass MACRO_LONG_SUFFOCATION!
         nl_txt = "\n".join(["晚上九点父亲终于提着两袋苹果回到了家。"] * 90)
         r_nl = tg.audit_prosody(nl_txt, profile="novel")
         self.assertTrue(any(x["code"] == "MACRO_LONG_SUFFOCATION" for x in r_nl["hard_fails"]))

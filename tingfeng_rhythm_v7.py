@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-听风 (TingFeng) v7.0 多尺度韵律结构、隐性边界与段落收束分析引擎 (tingfeng_rhythm_v7.py)
+听风 (TingFeng) v7.2.1 纯音韵与多尺度韵律结构引擎 (tingfeng_rhythm_v7.py)
 
-零 LLM、零重依赖，基于实证消融与同题材对照验证构建三大核心层：
-  1. 标点免疫纯音系解耦 + 隐性 #1 PW / #2 PPh 韵律边界分析 (analyze_implicit_prosody)
-     - 独立拆出不受逗号扰动的纯音系子分 (phon_only_similarity) 与显性标点句长子分 (punct_rhythm_similarity)；
-     - 去标点纯汉字流上按词汇凝聚度 (#1 PW) + 封闭类语法枢纽切分隐性 #2 PPh 气口。
-  2. 跨段落多尺度节奏同构检测 (detect_rhythm_isomorphism)
-     - 计算叙述段落归一化分句长度轮廓的成对 DTW 距离，定位内容不同但展开节拍高度复用的同构段落簇。
-  3. 段落/句尾闭合与 AI 修辞收束分类 (analyze_closures)
-     - 识别现代大模型在小说续写中高频出现的“过度流畅 + 密集比喻收束 + 二元对立骨架 + 孤立短句打卡”结构特征。
+严格恪守【Tier-0 音韵与韵律层】职责边界（不包含修辞套话词典、纯语义或句法语法规则）：
+  1. 真正标点免疫的独立纯音系通道 + 标点—变调分歧度 (compute_decoupled_subscores)
+     - 在独立去标点纯汉字流上计算 phon_only_similarity（Δ=0 严格标点免疫）；
+     - 量化显性标点与连续字流之间的变调/声调分歧度 punct_sandhi_divergence。
+  2. 高阶声调序列动力学 (compute_higher_order_tone_stats)
+     - 计算二阶条件声调熵 H(T_t | T_{t-1}, T_{t-2})、三音节声调复读集中度与变调激活率。
+  3. 去标点隐性 #1 PW / #2 PPh 韵律边界估计 (analyze_implicit_prosody)
+     - 无标点纯汉字流上按词汇凝聚度 (#1 PW) + 封闭类枢纽估计隐性 #2 PPh 气口。
+  4. 全篇覆盖的多尺度跨段落节奏轮廓同构检测 (detect_rhythm_isomorphism)
+     - 重叠滑动窗口 (win=30, stride=15) + 全文分层抽样，100% 覆盖长篇前后段。
 """
 from __future__ import annotations
 
@@ -31,28 +33,6 @@ IMPLICIT_PIVOT_2CHAR: Set[str] = {
 }
 IMPLICIT_PIVOT_1CHAR: Set[str] = set("的了着过在把被从向对却但而就便")
 
-# Closure & rhetorical habit patterns (empirically verified: 0/11 FPR on published books, 3/3 recall on AI continuations)
-SIMILE_ANY_RE = re.compile(
-    r"(?:像(?:是|一块|一根|一枚|一只|一层|一种|某种|一场|一团|一道|一片|三根|两条|一把|一颗|一堵|一张|被)"
-    r"|仿佛[\u4e00-\u9fa5]{2,12}(?:一样|般|在)"
-    r"|宛如[\u4e00-\u9fa5]{2,12}"
-    r"|更像是一种)"
-)
-SIMILE_END_RE = re.compile(
-    r"(?:像|像是|仿佛|宛如|如同)[\u4e00-\u9fa5]{2,20}[。！？…]*$"
-)
-BINARY_ANTITHESIS_RE = re.compile(
-    r"(?:不是[\u4e00-\u9fa5]{1,12}[，,]\s*(?:而是|更像是|只是)"
-    r"|说不上[\u4e00-\u9fa5]{1,8}[，,]\s*但"
-    r"|与其说[\u4e00-\u9fa5]{2,14}[，,]\s*不如说"
-    r"|看似[\u4e00-\u9fa5]{2,10}[，,]\s*实则)"
-)
-ABSTRACT_EVAL_END_RE = re.compile(
-    r"(?:让人[\u4e00-\u9fa5]{2,14}|像在[\u4e00-\u9fa5]{2,10}什么|说不清道不明|不需要解释"
-    r"|某种[\u4e00-\u9fa5]{2,10}|这一切的意义|注定没有答案|再也无法回到)[。！？…]*$"
-)
-SUSPENSION_END_RE = re.compile(r"(?:……|\.{2,}|——)[”」]?$")
-
 
 def _sigmoid_pct(logit: float) -> int:
     return round(100.0 / (1.0 + math.exp(-max(-15.0, min(15.0, logit)))))
@@ -66,10 +46,10 @@ def compute_decoupled_subscores(
     """
     Decompose Axis B into 3 transparent, independently interpretable sub-scores:
       - phon_only_similarity   : Strictly punctuation-independent pure phonology + tone + UID,
-                                 computed on a punctuation-stripped Hanzi stream when provided (Δ=0 under comma edits!)
+                                 computed on a punctuation-stripped Hanzi stream (Δ=0 under comma edits!)
       - punct_rhythm_similarity: Explicit punctuation & clause-length rhythm (CV / nPVI / MeanLen)
       - discourse_func_similarity: Function-word & register density (的 / modal clitics)
-      - punct_sandhi_divergence: |punct_aware_phon_logit - raw_stream_phon_logit| (how much commas alter sandhi/tone flow)
+      - punct_sandhi_divergence: |punct_aware_phon_logit - raw_stream_phon_logit|
     """
     phon_keys = ("t5_ratio", "t3_cluster_per_100", "tone_surprisal", "heterotone_syl_per_100", "uid_local_diff", "uid_surp_std")
     by_f = {c["feature"]: float(c["contrib_logit"]) for c in feature_contributions}
@@ -93,6 +73,38 @@ def compute_decoupled_subscores(
     }
 
 
+def compute_higher_order_tone_stats(
+    tones: Sequence[int],
+    lex_tones: Sequence[int],
+) -> Dict[str, float]:
+    """
+    Pure tone-sequence higher-order statistics (zero vocabulary / zero punctuation):
+      - h_tone_order2: 2nd-order conditional tone entropy H(T_t | T_{t-2}, T_{t-1}) in bits
+      - tri_rep_rate : Top-10 tone trigram concentration ratio
+      - sandhi_rate  : Fraction of syllables undergoing lexical-to-surface tone sandhi
+    """
+    n = len(tones)
+    if n < 12:
+        return {"h_tone_order2": 0.0, "tri_rep_rate": 0.0, "sandhi_rate": 0.0}
+
+    ctx_cnt: Counter = Counter()
+    full_cnt: Counter = Counter()
+    for k in range(2, n):
+        ctx = (tones[k - 2], tones[k - 1])
+        full = (tones[k - 2], tones[k - 1], tones[k])
+        ctx_cnt[ctx] += 1
+        full_cnt[full] += 1
+    tot = max(1, n - 2)
+    h2 = -sum((c / tot) * math.log2(c / ctx_cnt[f[:-1]]) for f, c in full_cnt.items())
+    tri_top10 = sum(c for _, c in full_cnt.most_common(10)) / tot
+    sandhi = sum(1 for a, b in zip(tones, lex_tones) if a != b) / n
+    return {
+        "h_tone_order2": round(h2, 4),
+        "tri_rep_rate": round(tri_top10, 4),
+        "sandhi_rate": round(sandhi, 4),
+    }
+
+
 def analyze_implicit_prosody(text: str, pw_set: Set[str]) -> Dict[str, Any]:
     """
     Punctuation-independent #1 PW & #2 PPh boundary estimation on pure Hanzi streams.
@@ -109,7 +121,6 @@ def analyze_implicit_prosody(text: str, pw_set: Set[str]) -> Dict[str, Any]:
             "punct_pph_ratio": 1.0,
         }
 
-    # Greedy max-match #1 PW segmentation
     words: List[str] = []
     pw_chars = 0
     i = 0
@@ -122,7 +133,6 @@ def analyze_implicit_prosody(text: str, pw_set: Set[str]) -> Dict[str, Any]:
             words.append(hz_only[i])
             i += 1
 
-    # Group into #2 PPh implicit prosodic phrases
     pphs: List[int] = []
     cur_len = 0
     for w in words:
@@ -173,9 +183,8 @@ def _dtw_distance(a: Sequence[float], b: Sequence[float]) -> float:
 
 def detect_rhythm_isomorphism(para_items: Sequence[Tuple[int, int, str]]) -> Dict[str, Any]:
     """
-    Multi-scale cross-paragraph rhythm isomorphism via normalized clause-length DTW.
-    para_items: list of (para_idx, line_no, para_text).
-    Identifies clusters of >=3 distinct narration paragraphs sharing near-identical cadence contours.
+    Full-document multi-scale cross-paragraph rhythm isomorphism via normalized clause-length DTW
+    with overlapping sliding windows (win=30, stride=15) + global stratified sampling (100% coverage).
     """
     profiles: List[Dict[str, Any]] = []
     for p_idx, line_no, p_txt in para_items:
@@ -194,17 +203,16 @@ def detect_rhythm_isomorphism(para_items: Sequence[Tuple[int, int, str]]) -> Dic
                 "preview": s[:28] + ("…" if len(s) > 28 else ""),
             })
 
-    if len(profiles) < 3:
+    m = len(profiles)
+    if m < 3:
         return {
-            "narration_multi_clause_paras": len(profiles),
+            "narration_multi_clause_paras": m,
+            "coverage_pct": 100.0,
             "para_dtw_mean": 0.0,
             "near_dup_ratio": 0.0,
             "isomorphic_clusters": [],
         }
 
-    # Full-document coverage via overlapping sliding windows (win=30, stride=15) + global stratified sample
-    # Eliminates the old [:60] blind spot on long chapters while keeping O(N) bounded millisecond latency!
-    m = len(profiles)
     dtw_vals: List[float] = []
     adj: Dict[int, Set[int]] = {i: set() for i in range(m)}
 
@@ -213,7 +221,6 @@ def detect_rhythm_isomorphism(para_items: Sequence[Tuple[int, int, str]]) -> Dic
             return
         d = _dtw_distance(profiles[i]["norm"], profiles[j]["norm"])
         dtw_vals.append(d)
-        # Require both normalized shape similarity (<=0.065) AND bounded absolute speed gap (<=40%)
         avg_i = sum(profiles[i]["lens"]) / len(profiles[i]["lens"])
         avg_j = sum(profiles[j]["lens"]) / len(profiles[j]["lens"])
         speed_ratio = max(avg_i, avg_j) / max(1.0, min(avg_i, avg_j))
@@ -226,7 +233,6 @@ def detect_rhythm_isomorphism(para_items: Sequence[Tuple[int, int, str]]) -> Dic
             for j in range(i + 1, m):
                 compare_pair(i, j)
     else:
-        # 1. Local overlapping sliding windows across the ENTIRE chapter (zero tail blind spot!)
         win_sz, stride = 30, 15
         for start in range(0, m, stride):
             end = min(m, start + win_sz)
@@ -235,7 +241,6 @@ def detect_rhythm_isomorphism(para_items: Sequence[Tuple[int, int, str]]) -> Dic
                     compare_pair(i, j)
             if end == m:
                 break
-        # 2. Stratified global sample (up to 36 evenly spaced paragraphs across whole document)
         step = max(1, m // 36)
         sample_idxs = list(range(0, m, step))[:36]
         for a_i in range(len(sample_idxs)):
@@ -269,70 +274,4 @@ def detect_rhythm_isomorphism(para_items: Sequence[Tuple[int, int, str]]) -> Dic
         "para_dtw_mean": mean_dtw,
         "near_dup_ratio": near_dup,
         "isomorphic_clusters": clusters[:3],
-    }
-
-
-def analyze_closures(para_items: Sequence[Tuple[int, int, str]], total_hanzi: int) -> Dict[str, Any]:
-    """
-    Sentence/paragraph closure & rhetorical structure analyzer.
-    Classifies narration paragraph endings and collects pinpointable simile/antithesis instances.
-    """
-    hz_k = max(0.5, total_hanzi / 1000.0)
-    closure_dist: Counter[str] = Counter()
-    simile_hits: List[Dict[str, Any]] = []
-    binary_hits: List[Dict[str, Any]] = []
-    simile_end_cnt = 0
-    abstract_end_cnt = 0
-    solo_short_cnt = 0
-    narr_count = 0
-
-    for p_idx, line_no, p_txt in para_items:
-        s = p_txt.strip()
-        if not s or (s.startswith("“") and s.endswith("”")) or (s.startswith("「") and s.endswith("」")):
-            continue
-        narr_count += 1
-        p_hz = len(HANZI_RE.findall(s))
-
-        # Collect pinpointable simile & binary antithesis spans
-        for m in SIMILE_ANY_RE.finditer(s):
-            s_i = m.start()
-            e_i = min(len(s), m.end() + 8)
-            simile_hits.append({
-                "para": p_idx, "line": line_no, "start": s_i, "end": e_i,
-                "snippet": s[s_i:e_i],
-            })
-        for m in BINARY_ANTITHESIS_RE.finditer(s):
-            binary_hits.append({
-                "para": p_idx, "line": line_no, "start": m.start(), "end": m.end(),
-                "snippet": m.group(0),
-            })
-
-        # Classify paragraph ending function
-        if 2 <= p_hz <= 10:
-            solo_short_cnt += 1
-            closure_dist["staccato_solo"] += 1
-        elif SUSPENSION_END_RE.search(s):
-            closure_dist["open_suspension"] += 1
-        elif SIMILE_END_RE.search(s):
-            simile_end_cnt += 1
-            closure_dist["simile_metaphor"] += 1
-        elif ABSTRACT_EVAL_END_RE.search(s):
-            abstract_end_cnt += 1
-            closure_dist["abstract_summary"] += 1
-        else:
-            closure_dist["concrete_narrative"] += 1
-
-    return {
-        "narration_paragraphs": narr_count,
-        "closure_distribution": dict(closure_dist),
-        "simile_any_count": len(simile_hits),
-        "simile_any_p1k": round(len(simile_hits) / hz_k, 2),
-        "simile_end_count": simile_end_cnt,
-        "simile_end_p1k": round(simile_end_cnt / hz_k, 2),
-        "binary_count": len(binary_hits),
-        "binary_p1k": round(len(binary_hits) / hz_k, 2),
-        "abstract_end_p1k": round(abstract_end_cnt / hz_k, 2),
-        "solo_short_ratio": round(solo_short_cnt / max(1, narr_count), 3),
-        "simile_hits": simile_hits[:12],
-        "binary_hits": binary_hits[:12],
     }

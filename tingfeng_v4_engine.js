@@ -495,24 +495,6 @@
       short: "跨段同构",
       cls: "hl-METRONOME",
       pillCls: "bg-indigo-50 text-indigo-800 border-indigo-300"
-    },
-    AI_SIMILE_OVERCLOSURE: {
-      axis: "B",
-      priority: 2,
-      axisTag: "比喻收束",
-      label: "比喻/拟物收束过密",
-      short: "比喻过密",
-      cls: "hl-AI_CLICHE",
-      pillCls: "bg-pink-50 text-pink-900 border-pink-300"
-    },
-    AI_BINARY_ANTITHESIS: {
-      axis: "B",
-      priority: 3,
-      axisTag: "对立骨架",
-      label: "二元对立修辞骨架偏密",
-      short: "二元对立",
-      cls: "hl-DE_NOMINAL",
-      pillCls: "bg-teal-50 text-teal-900 border-teal-300"
     }
   };
 
@@ -541,8 +523,6 @@
     FINAL_TONE_REP: "FINAL_TONE_REP",
     METRONOME: "METRONOME",
     CROSS_PARA_RHYTHM_ISO: "CROSS_PARA_RHYTHM_ISO",
-    AI_SIMILE_OVERCLOSURE: "AI_SIMILE_OVERCLOSURE",
-    AI_BINARY_ANTITHESIS: "AI_BINARY_ANTITHESIS",
     HIGH_AI_RHYTHM_WINDOW: "UID_FLAT"
   };
 
@@ -2250,9 +2230,10 @@
       v5G2pBackend: v5.g2p_backend || "pypinyin",
       v5FocusGain: typeof v5.focus_gain === "number" ? v5.focus_gain : 0,
       v5Subscores: v5.subscores || null,
+      v5ToneDynamics: v5.tone_dynamics || null,
       v5ImplicitProsody: v5.implicit_prosody || null,
       v5RhythmIso: v5.rhythm_isomorphism || null,
-      v5Closures: v5.closures || null,
+      v5ScopeBoundary: v5.scope_boundary || null,
       v5AuthorDev: v5.author_deviation || null,
       v5Trajectory: v5.trajectory || null,
       v5AiAttribution: v5.ai_attribution || null,
@@ -2399,16 +2380,18 @@
             : "篇章波形：≥3段激活";
         const attr = res.v5AiAttribution;
         const sub = res.v5Subscores;
+        const td = res.v5ToneDynamics;
         const imp = res.v5ImplicitProsody;
         const iso = res.v5RhythmIso;
-        const clo = res.v5Closures;
         const ad = res.v5AuthorDev;
-        const subTxt = sub ? `🎵 纯音系无标点=${sub.phon_only_similarity}% ｜ 标点断句=${sub.punct_rhythm_similarity}%` : "";
+        const subTxt = sub
+          ? `🎵 真无标点纯音系=${sub.phon_only_similarity}% ｜ ⚡标点-变调分歧=${typeof sub.punct_sandhi_divergence === "number" ? sub.punct_sandhi_divergence.toFixed(3) : "0.000"}`
+          : "";
+        const tdTxt = td && td.h_tone_order2 ? `🎼 二阶调熵 H₂=${td.h_tone_order2}b` : "";
         const impTxt = imp && imp.pph_count ? `🌊 隐性#2PPh均${imp.pph_mean}字(CV=${imp.pph_cv})` : "";
         const isoTxt = iso && iso.para_dtw_mean ? `🔁 跨段DTW=${iso.para_dtw_mean}` : "";
-        const cloTxt = clo ? `✨ 比喻=${clo.simile_any_p1k}/千字` : "";
         const adTxt = ad
-          ? `<span class="px-1.5 py-0.5 rounded ${ad.verdict === "strong_drift" ? "bg-rose-100 text-rose-800 font-bold" : ad.verdict === "mild_drift" ? "bg-amber-100 text-amber-900 font-semibold" : "bg-emerald-100 text-emerald-800 font-semibold"}">🧬 声纹偏离 ${ad.deviation_sigma}σ (${esc(ad.verdict_zh)})</span>`
+          ? `<span class="px-1.5 py-0.5 rounded ${ad.verdict === "strong_drift" ? "bg-rose-100 text-rose-800 font-bold" : ad.verdict === "mild_drift" ? "bg-amber-100 text-amber-900 font-semibold" : "bg-emerald-100 text-emerald-800 font-semibold"}">🧬 纯音韵声纹 ${ad.deviation_sigma}σ (${esc(ad.verdict_zh)})</span>`
           : "";
         const drvTxt =
           attr && attr.top_drivers && attr.top_drivers.length
@@ -2420,10 +2403,10 @@
         ribbon.innerHTML = [
           adTxt,
           subTxt ? `<span>${esc(subTxt)}</span>` : "",
+          tdTxt ? `<span>${esc(tdTxt)}</span>` : "",
           `<span>📈 ${esc(tjTxt)}</span>`,
           impTxt ? `<span>${esc(impTxt)}</span>` : "",
           isoTxt ? `<span>${esc(isoTxt)}</span>` : "",
-          cloTxt ? `<span>${esc(cloTxt)}</span>` : "",
           drvTxt ? `<span>${esc(drvTxt)}</span>` : ""
         ]
           .filter(Boolean)
@@ -3096,7 +3079,8 @@
             <span>CV=${f.cv ? f.cv.mean.toFixed(2) : "--"}</span>
             <span>轻声=${f.t5_pct ? f.t5_pct.mean.toFixed(1) : "--"}%</span>
             <span>跨段DTW=${f.para_dtw_mean ? f.para_dtw_mean.mean.toFixed(3) : "--"}</span>
-            <span>比喻密度=${f.simile_any_p1k ? f.simile_any_p1k.mean.toFixed(2) : "--"}/千字</span>
+            <span>标点-变调分歧=${f.punct_sandhi_div ? f.punct_sandhi_div.mean.toFixed(3) : "--"}</span>
+            <span>二阶调熵=${f.h_tone_order2 ? f.h_tone_order2.mean.toFixed(2) : "--"}b</span>
           </div>
         </div>`;
       } catch (_) {}
@@ -3228,11 +3212,11 @@
 
     document.getElementById("copySinglePromptBtn").onclick = () => {
       const txt = (state.analysis && state.analysis.v5Backend && state.analysis.v5RepairPrompt) || buildSinglePolishPrompt(state.analysis, profSel.value);
-      copyTextSafe(txt, "已复制 v7.1 段落定点修改指令");
+      copyTextSafe(txt, "已复制 v7.2.1 纯音韵段落定点修改指令");
     };
     document.getElementById("copyK5PromptBtn").onclick = () => {
       const txt = (state.analysis && state.analysis.v5Backend && state.analysis.v5RepairPrompt) || buildK5Prompt(state.analysis, profSel.value);
-      copyTextSafe(txt, "已复制多取向定点改写指令，生成后粘回下方跑四重硬约束帕累托验算即可");
+      copyTextSafe(txt, "已复制多取向定点改写指令，生成后粘回下方跑纯音韵硬约束 + 原文 x_0 帕累托验算即可");
     };
     document.getElementById("verifyManualBtn").onclick = async () => {
       const raw = document.getElementById("manualK5Input").value.trim();
@@ -3250,7 +3234,7 @@
       const modalOrigText = state.analysis ? state.analysis.text : "";
       if (global.location && /^https?:$/i.test(global.location.protocol) && state.analysis) {
         try {
-          statusEl.textContent = `正在对 ${cands.length} 个候选与原文 x_0 执行 v7.2 命题表层硬约束 + 帕累托验算…`;
+          statusEl.textContent = `正在对 ${cands.length} 个候选与原文 x_0 执行 v7.2.1 纯音韵护栏 + 帕累托验算…`;
           const resp = await fetch("/api/rerank-v71", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -3271,13 +3255,13 @@
               best_author_fit: "🧬 最贴合声纹"
             };
             if (rr.verdict === "NO_FEASIBLE" || rr.status === "no_feasible_candidate") {
-              statusEl.textContent = `⚠️ [v7.2 后端验算] ${rr.total_candidates} 个候选全部未通过硬约束（建议保留原文，仅作诊断）：`;
+              statusEl.textContent = `⚠️ [v7.2.1 纯音韵验算] ${rr.total_candidates} 个候选全部未通过音韵/锁定护栏（建议保留原文）：`;
             } else if (rr.verdict === "KEEP_ORIGINAL") {
-              statusEl.textContent = `🛑 [v7.2 后端验算 · 建议保留原文] 全部可行候选均被原文 x_0 支配（改写后反而全面退化）：`;
+              statusEl.textContent = `🛑 [v7.2.1 纯音韵验算 · 建议保留原文] 全部可行候选在音韵维度均被原文 x_0 支配：`;
             } else if (rr.verdict === "TRADEOFF") {
-              statusEl.textContent = `⚖️ [v7.2 后端验算 · 存在权衡] ${rr.improved_over_original_count}/${rr.total_candidates} 个候选与原文并列帕累托前沿（需人工确认语义与取舍）：`;
+              statusEl.textContent = `⚖️ [v7.2.1 纯音韵验算 · 存在权衡] ${rr.improved_over_original_count}/${rr.total_candidates} 个候选与原文并列帕累托前沿（仅验算音韵/节奏，语义与语法请人工复核）：`;
             } else {
-              statusEl.textContent = `✅ [v7.2 后端验算 · 可信改善] ${rr.improved_over_original_count}/${rr.total_candidates} 个候选优于原文（仍需人工确认深层语义）：`;
+              statusEl.textContent = `✅ [v7.2.1 纯音韵验算 · 音韵改善] ${rr.improved_over_original_count}/${rr.total_candidates} 个候选在音韵维度优于原文（仅验算音韵/节奏，语义与语法请人工复核）：`;
             }
             listEl.innerHTML = (rr.candidates || [])
               .map((c) => {
@@ -3304,7 +3288,7 @@
                     <div class="flex items-center gap-1.5 flex-wrap">
                       <span class="font-mono font-bold text-zinc-800">候选 #${c.index}</span>
                       ${tags.join("")}
-                      <span class="text-[11px] font-mono text-zinc-600">顺口 ${m.fluency_score} · AI相似 ${m.ai_similarity}% · 纯音系 ${m.phon_only_similarity}% · 比喻 ${m.simile_any_p1k}/千字${devTxt} · 保真 ${m.edit_similarity_pct}%</span>
+                      <span class="text-[11px] font-mono text-zinc-600">顺口 ${m.fluency_score} · AI相似 ${m.ai_similarity}% · 真无标点音系 ${m.phon_only_similarity}% · 标点分歧 ${typeof m.punct_sandhi_divergence === "number" ? m.punct_sandhi_divergence.toFixed(3) : "0.000"}${devTxt} · 保真 ${m.edit_similarity_pct}%</span>
                     </div>
                     ${canApply ? `<button type="button" data-cidx="${c.index}" data-ver="${modalTextVer}" class="apply-v71-cand px-2.5 py-1 rounded-md bg-zinc-900 text-white text-[11px] font-semibold hover:bg-zinc-700">采用此版</button>` : ""}
                   </div>
@@ -3349,7 +3333,7 @@
       }
 
       const ranked = verifyAndRankCandidates(state.analysis, cands, profSel.value);
-      statusEl.textContent = `⚠️ [离线降级 · 前端基础验算，未启用 v7.2 后端命题硬约束] 已完成 ${ranked.length} 个版本排序：`;
+      statusEl.textContent = `⚠️ [离线降级 · 前端基础验算，未启用 v7.2.1 后端纯音韵护栏] 已完成 ${ranked.length} 个版本排序：`;
       renderRankedList(ranked, state.analysis);
     };
 

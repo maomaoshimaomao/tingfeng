@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
-听风 (TingFeng) v6.0 单源音系与默读韵律引擎 (tingfeng_gate.py)
+听风 (TingFeng) v7.2.1 纯音韵与默读韵律引擎 (tingfeng_gate.py)
+
+职责边界（Tier-0 音韵/韵律层）：
+  - 本引擎只对声调连读变调、音段冲突、气口/隐性韵律、跨段节奏同构与纯音韵声纹负责；
+  - 语义真值/否定极性、语法完整性及修辞比喻词典均属越界（Out-of-Scope），由上游审校或人工确认。
 
 核心理论与工程架构：
   1. 零分词依赖、反局部雕花底盘（Tokenizer-Invariant Core）：
@@ -36,7 +40,7 @@ except ImportError:
     Style = None
     HAS_PYPINYIN = False
 
-__version__ = "7.2.0"
+__version__ = "7.2.1"
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent
 BUNDLE_PATH = ROOT_DIR / "aishell_hc3_bundle.json"
@@ -1270,6 +1274,14 @@ def _audit_block(
     hard_fails.sort(key=lambda x: -x.get("cog_load", 1.0))
     soft_warnings.sort(key=lambda x: -x.get("cog_load", 1.0))
 
+    tone_dynamics: Dict[str, float] = {"h_tone_order2": 0.0, "tri_rep_rate": 0.0, "sandhi_rate": 0.0}
+    if para_idx == 0 and len(all_hanzi) >= 12:
+        import tingfeng_rhythm_v7 as rv7  # type: ignore
+        tone_dynamics = rv7.compute_higher_order_tone_stats(
+            [int(t["tone"]) for t in all_hanzi],
+            [int(t["lex_tone"]) for t in all_hanzi],
+        )
+
     out: Dict[str, Any] = {
         "g2p_backend": active_g2p,
         "total_hanzi": total_hz,
@@ -1290,6 +1302,7 @@ def _audit_block(
         "ai_risk": ai_risk,
         "ai_similarity": ai_risk,
         "ci_half_width": ci_hw,
+        "tone_dynamics": tone_dynamics,
         "feature_contributions": feature_contribs,
         "hard_fails": hard_fails,
         "soft_warnings": soft_warnings,
@@ -1374,17 +1387,23 @@ def audit_prosody(
 
     paras = _strip_markdown_nonprose(raw_text)
     if not paras:
+        import tingfeng_v7_rewriter as trw  # type: ignore
         return {
             "version": __version__, "engine": engine, "g2p_backend": "pypinyin",
             "theta_name": theta_name, "pass": True, "profile": profile, "profile_name": prof["name"],
             "total_hanzi": 0, "paragraphs_count": 0, "fluency_score": 100, "ai_risk": 0, "ai_similarity": 0,
             "focus_gain": 0.0,
-            "subscores": {"phon_only_similarity": 0, "punct_rhythm_similarity": 0, "discourse_func_similarity": 0},
+            "subscores": {
+                "phon_only_similarity": 0, "phon_explicit_similarity": 0,
+                "punct_sandhi_divergence": 0.0, "punct_rhythm_similarity": 0,
+                "discourse_func_similarity": 0,
+            },
+            "tone_dynamics": {"h_tone_order2": 0.0, "tri_rep_rate": 0.0, "sandhi_rate": 0.0},
             "implicit_prosody": {"pph_count": 0, "pph_mean": 0.0, "pph_cv": 0.0, "pw_coverage": 0.0, "punct_pph_ratio": 1.0},
-            "rhythm_isomorphism": {"narration_multi_clause_paras": 0, "para_dtw_mean": 0.0, "near_dup_ratio": 0.0, "isomorphic_clusters": []},
-            "closures": {"narration_paragraphs": 0, "closure_distribution": {}, "simile_any_count": 0, "simile_any_p1k": 0.0, "simile_end_p1k": 0.0, "binary_count": 0, "binary_p1k": 0.0, "solo_short_ratio": 0.0},
+            "rhythm_isomorphism": {"narration_multi_clause_paras": 0, "coverage_pct": 100.0, "para_dtw_mean": 0.0, "near_dup_ratio": 0.0, "isomorphic_clusters": []},
             "author_deviation": None,
             "rewrite_targets": [],
+            "scope_boundary": trw.SCOPE_BOUNDARY,
             "ai_attribution": {"top_drivers": [], "top_protectors": [], "paragraph_hotspots": []},
             "trajectory": {"state": "short_sample", "valid_paragraphs": 0, "len_std": 0.0, "t4_std": 0.0, "peak_trough_len_delta": 0.0, "points": []},
             "scale_gate": {"mode": scale_mode, "window_active": False, "min_window_han": prof["min_window_han"]},
@@ -1542,7 +1561,7 @@ def audit_prosody(
             if gx["code"] == "MACRO_LONG_SUFFOCATION":
                 all_telemetry.append(gx)
 
-    # v7.2 Decoupled Truly Punctuation-Free Pure Phonology Pass + Implicit #2 PPh + Full-Text DTW + Closures
+    # v7.2.1 Pure Phonology/Prosody Pass: Truly Punctuation-Free Pure Phonology + Implicit #2 PPh + Full-Text DTW
     import tingfeng_rhythm_v7 as rv7  # type: ignore
 
     active_lr = lr_override if lr_override is not None else _ensure_bundle()["PROSODIC_LR_MODEL"]
@@ -1563,9 +1582,8 @@ def audit_prosody(
     )
     implicit_prosody = rv7.analyze_implicit_prosody(narr_only_txt or joined, _PW_SET)
     rhythm_isomorphism = rv7.detect_rhythm_isomorphism(para_items_v7)
-    closures = rv7.analyze_closures(para_items_v7, global_res["total_hanzi"])
 
-    # Emit pinpointable v7.0 structural rhythm warnings
+    # Emit pinpointable v7 structural rhythm warnings (strictly prosody, zero rhetorical cliché dictionaries)
     for clu in rhythm_isomorphism.get("isomorphic_clusters", [])[:1]:
         p_list = "/".join(f"P{p}" for p in clu["paras"][:5])
         cad_ex = "｜".join(clu["sample_cadences"][:3])
@@ -1591,64 +1609,17 @@ def audit_prosody(
         else:
             all_telemetry.append(iso_item)
 
-    if closures["simile_any_p1k"] >= 1.20 and closures["simile_any_count"] >= 3:
-        first_hit = closures["simile_hits"][0]
-        p_tags = "/".join(f"P{h['para']}" for h in closures["simile_hits"][:4])
-        sim_item = {
-            "severity": "soft" if window_active else "telemetry",
-            "code": "AI_SIMILE_OVERCLOSURE",
-            "track": "narration",
-            "scale": "window",
-            "para": first_hit["para"],
-            "line": first_hit["line"],
-            "start": first_hit["start"],
-            "end": first_hit["end"],
-            "snippet": first_hit["snippet"],
-            "hotspot_paras": sorted({h["para"] for h in closures["simile_hits"][:5]}),
-            "reason": f"比喻/拟物收束过密（{closures['simile_any_count']} 处，{closures['simile_any_p1k']}/千字，段尾比喻 {closures['simile_end_p1k']}/千字；分布：{p_tags}）",
-            "fix": "删去半数“像某种/像一块/像是一枚……”式装饰比喻，直接落回具体动作或感官事实。",
-            "cog_load": 1.18,
-            "familiarity_discounted": False,
-        }
-        if window_active:
-            all_soft.append(sim_item)
-        else:
-            all_telemetry.append(sim_item)
-
-    if closures["binary_count"] >= 2 and closures["binary_p1k"] >= 0.35:
-        b0 = closures["binary_hits"][0]
-        bin_item = {
-            "severity": "soft" if window_active else "telemetry",
-            "code": "AI_BINARY_ANTITHESIS",
-            "track": "narration",
-            "scale": "window",
-            "para": b0["para"],
-            "line": b0["line"],
-            "start": b0["start"],
-            "end": b0["end"],
-            "snippet": b0["snippet"],
-            "reason": f"二元对立修辞骨架偏密（{closures['binary_count']} 处，{closures['binary_p1k']}/千字，如「{b0['snippet']}」）",
-            "fix": "改用直接陈述替代“不是A，而是/更像是B”或“说不上A，但B”式对称收束。",
-            "cog_load": 1.05,
-            "familiarity_discounted": False,
-        }
-        if window_active:
-            all_soft.append(bin_item)
-        else:
-            all_telemetry.append(bin_item)
-
     author_deviation = None
     if author_profile is not None:
         import tingfeng_author as ta  # type: ignore
         author_deviation = ta.compare_to_author(joined, author_profile)
 
-    # v7.1 Local AI-ness Pinpointing (Top-6 highest-leverage paragraphs) + safe trailing-simile trim candidates
+    # v7.2.1 Pure-Prosody Paragraph Pinpointing + LOO Global Contribution I_i = S(X) - S(X \ p_i)
     import tingfeng_v7_rewriter as trw  # type: ignore
 
     para_line_map = {p_idx: ln for p_idx, (ln, _) in enumerate(paras, start=1)}
     partial_for_loc = {
         "ai_similarity": global_res["ai_risk"],
-        "closures": closures,
         "rhythm_isomorphism": rhythm_isomorphism,
         "ai_attribution": ai_attribution,
     }
@@ -1656,31 +1627,7 @@ def audit_prosody(
         partial_for_loc, para_text_map, para_line_map, locked_terms=locked, profile=profile
     )
 
-    # Attach conservative rhetorical-compression suggestion (explicitly marked needs_human_confirm=True!)
-    if suggest_counterfactuals:
-        for tg_it in rewrite_targets:
-            if tg_it.get("rhetorical_trim_suggestions"):
-                se0 = tg_it["rhetorical_trim_suggestions"][0]
-                for it in all_soft:
-                    if it["code"] == "AI_SIMILE_OVERCLOSURE" and not it.get("suggestions"):
-                        it["para"] = tg_it["para"]
-                        it["line"] = tg_it["line"]
-                        it["start"] = se0["start"]
-                        it["end"] = se0["end"]
-                        it["snippet"] = se0["snippet"]
-                        it["suggestions"] = [{
-                            "replacement": "",
-                            "note": se0["note"],
-                            "delta_load": -1.18,
-                            "delta_ai": 0,
-                            "new_hard_count": len(all_hard),
-                            "needs_human_confirm": True,
-                            "verified": False,
-                        }]
-                        break
-                break
-
-    # Optional Counterfactual Minimal-Edit Candidate Search (actually re-scored & verified in-memory!)
+    # Optional Counterfactual Minimal-Edit Candidate Search (strictly phonological re-scoring)
     if suggest_counterfactuals:
         try:
             import tingfeng_counterfactual as tcf  # type: ignore
@@ -1716,11 +1663,12 @@ def audit_prosody(
         "ai_similarity": global_res["ai_risk"],
         "ci_half_width": global_res["ci_half_width"],
         "subscores": subscores,
+        "tone_dynamics": global_res["tone_dynamics"],
         "implicit_prosody": implicit_prosody,
         "rhythm_isomorphism": rhythm_isomorphism,
-        "closures": closures,
         "author_deviation": author_deviation,
         "rewrite_targets": rewrite_targets,
+        "scope_boundary": trw.SCOPE_BOUNDARY,
         "ai_attribution": ai_attribution,
         "trajectory": trajectory,
         "scale_gate": {
@@ -1757,16 +1705,17 @@ def format_markdown(res: Dict[str, Any], source_label: str = "") -> str:
     tr = res.get("tracks", {})
     traj = res.get("trajectory", {})
     sub = res.get("subscores", {})
+    td = res.get("tone_dynamics", {})
     imp = res.get("implicit_prosody", {})
-    clo = res.get("closures", {})
     ad = res.get("author_deviation")
-    author_str = f" · 作者声纹偏离 **{ad['deviation_sigma']:.2f}σ ({ad['verdict_zh']})**" if ad else ""
+    author_str = f" · 纯音韵声纹偏离 **{ad['deviation_sigma']:.2f}σ ({ad['verdict_zh']})**" if ad else ""
     lines = [
-        f"# 听风 v{res.get('version', __version__)} 声韵与计算文体审校报告 {badge}" + (f" · `{source_label}`" if source_label else ""),
+        f"# 听风 v{res.get('version', __version__)} 纯音韵与默读韵律审校报告 {badge}" + (f" · `{source_label}`" if source_label else ""),
+        f"- **职责边界**：仅检验音韵、声调变调、气口与节奏（语义/语法/修辞由上游或人工确认）",
         f"- **档位**：{res.get('profile_name', res['profile'])} · **G2P**：`{res.get('g2p_backend', 'pypinyin')}` · **体量**：{res['total_hanzi']} 字 / {res['paragraphs_count']} 段（叙述 {tr.get('narration',{}).get('hanzi',0)} 字均 {tr.get('narration',{}).get('avg_len',0)}｜对白 {tr.get('dialogue',{}).get('hanzi',0)} 字均 {tr.get('dialogue',{}).get('avg_len',0)}）",
         f"- **尺度门禁**：{sg.get('note', '')}",
-        f"- **三轴总指标**：顺口度 **{res['fluency_score']}/100** · AI 节律相似度 **{res['ai_risk']}%{ci}**（纯音系无标点 `{sub.get('phon_only_similarity',0)}%`｜标点断句 `{sub.get('punct_rhythm_similarity',0)}%`）{author_str}",
-        f"- **v7 结构指标**：去标点隐性 `#2 PPh` 均长 `{imp.get('pph_mean',0)}`字 (CV=`{imp.get('pph_cv',0)}`) · 跨段 DTW=`{res.get('rhythm_isomorphism',{}).get('para_dtw_mean',0)}` · 比喻密度 `{clo.get('simile_any_p1k',0)}/千字` · 篇章波形 `{traj.get('state','short_sample')}` (σ_len={traj.get('len_std',0)})",
+        f"- **三轴总指标**：顺口度 **{res['fluency_score']}/100** · AI 节律相似度 **{res['ai_risk']}%{ci}**（真无标点纯音系 `{sub.get('phon_only_similarity',0)}%`｜标点—变调分歧 `{sub.get('punct_sandhi_divergence',0.0)}`｜标点断句 `{sub.get('punct_rhythm_similarity',0)}%`）{author_str}",
+        f"- **纯音韵深层指标**：二阶声调条件熵 H₂=`{td.get('h_tone_order2',0)}` bits（变调率 `{round(td.get('sandhi_rate',0)*100,1)}%`）· 隐性 `#2 PPh` 均长 `{imp.get('pph_mean',0)}`字 (CV=`{imp.get('pph_cv',0)}`) · 全篇跨段 DTW=`{res.get('rhythm_isomorphism',{}).get('para_dtw_mean',0)}` · 篇章波形 `{traj.get('state','short_sample')}` (σ_len={traj.get('len_std',0)})",
         f"- **门禁结果**：硬伤 **{res['hard_fail_count']}** 处 · 软提示 **{res['soft_warning_count']}** 处 · 窗口遥测 **{res.get('window_telemetry_count', 0)}** 处",
     ]
     if res["hard_fails"]:
@@ -1799,7 +1748,7 @@ def format_repair_prompt(res: Dict[str, Any], locked_terms: Sequence[str] = ()) 
             pass
     items = res["hard_fails"] + res["soft_warnings"][:6]
     if not items:
-        return "当前文本听风 v7.1 声韵门禁全绿，无需声韵返修。"
+        return "当前文本听风 v7.2.1 纯音韵门禁全绿，无需声韵返修。"
     bullets = []
     for i, it in enumerate(items, 1):
         sug = ""
@@ -1809,7 +1758,7 @@ def format_repair_prompt(res: Dict[str, Any], locked_terms: Sequence[str] = ()) 
             f"{i}. [L{it['line']} P{it['para']} {it['code']} ({'对白' if it.get('track') == 'dialogue' else '叙述'})] 原文「{it['snippet']}」→ {it['fix']}{sug}"
         )
     return (
-        "请仅对下方听风 v7.1 机械声韵门禁标出的具体句段做最小侵入微调"
+        "请仅对下方听风 v7.2.1 机械声韵门禁标出的具体句段做最小侵入微调"
         "（严格保留全部剧情、人名、《书名/术语》、事实锚点与角色对白声纹，其余段落一字不动）：\n\n"
         + "\n".join(bullets)
         + "\n"
@@ -1817,7 +1766,7 @@ def format_repair_prompt(res: Dict[str, Any], locked_terms: Sequence[str] = ()) 
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="听风 v6.0 单源音系与默读韵律审校门禁")
+    parser = argparse.ArgumentParser(description="听风 v7.2.1 纯音韵与默读韵律审校门禁")
     parser.add_argument("input", help="待审校文件路径 (.md / .txt)，传 - 则从 stdin 读取")
     parser.add_argument("--profile", choices=list(PROFILES.keys()), default="novel", help="文体档位")
     parser.add_argument("--engine", choices=["fast", "neural"], default="fast", help="G2P 引擎 (默认 fast 零重依赖；neural 启用上下文神经多音字)")
