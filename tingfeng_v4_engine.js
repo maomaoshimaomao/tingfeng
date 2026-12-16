@@ -2343,12 +2343,12 @@
       if (ribbon) {
         const tj = res.v5Trajectory;
         const fg = typeof res.v5FocusGain === "number" ? res.v5FocusGain : 0;
-        const fgTxt = fg >= 0 ? `+${fg.toFixed(2)} bits (句尾有劲)` : `${fg.toFixed(2)} bits (句尾偏平)`;
+        const fgTxt = `${fg >= 0 ? "+" : ""}${fg.toFixed(2)} bits (中性遥测)`;
         const tjTxt =
           tj && tj.valid_paragraphs >= 3
             ? `篇章波形：${tj.state === "flatline" ? "⚠️匀速直线" : "自然起伏"} (段均σ=${tj.len_std}字 · 峰谷差${tj.peak_trough_len_delta}字)`
             : "篇章波形：≥3段激活";
-        ribbon.innerHTML = `<span>🎯 句尾焦点增益 ΔS=${fgTxt}</span><span>📈 ${tjTxt}</span>`;
+        ribbon.innerHTML = `<span>📈 ${tjTxt}</span><span>📊 句尾惊异差 ΔS=${fgTxt}</span>`;
         ribbon.classList.remove("hidden");
       }
     } else {

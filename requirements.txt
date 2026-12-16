@@ -1,9 +1,7 @@
 aiohttp>=3.9.0
 numpy>=1.24.0
 pypinyin>=0.51.0
-# Optional: lightweight pure-NumPy neural Mandarin polyphone G2P (~1.7 MB, no PyTorch)
-# g2pM>=0.1.2.5
-# Optional: ONNX BERT Mandarin G2P (Tier 1 neural G2P)
+# Optional: enable edge-tts WordBoundary #2 PPh acoustic pause probe (strictly beta=0)
+# edge-tts>=7.0.0
+# Optional: external g2pW ONNX BERT-G2P hook (requires upstream g2pw + torch in your ML env)
 # g2pw
-# Optional: enable TTS pause-divergence & acoustic probes in tingfeng_neural.py
-# edge-tts>=6.1.0

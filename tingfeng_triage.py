@@ -67,10 +67,10 @@ def triage_single_comment(text: str) -> Dict[str, Any]:
         label = "TEMPLATE"
         confidence = "medium_high"
         reason = f"短等长低轻声模板象限（句均 {avg_len} 字, CV={cv}, 轻声 {t5}%, AxisB={ai_b}%）"
-    elif not low_conf and ((avg_len >= 14.5 and t5 <= 7.8) or (t5 <= 6.5 and t4 >= 36.5 and ai_b >= 30)):
+    elif not low_conf and ((avg_len >= 14.8 and t5 <= 7.5 and ai_b >= 20) or (t5 <= 5.0 and t4 >= 37.5 and ai_b >= 45)):
         label = "AI_ANALYTICAL"
         confidence = "medium"
-        reason = f"长书面低轻声分析型 AI 象限（句均 {avg_len} 字, 轻声 {t5}%, 去声 {t4}%）"
+        reason = f"长书面低轻声分析型 AI 象限（句均 {avg_len} 字, 轻声 {t5}%, 去声 {t4}%, AxisB={ai_b}%）"
     elif (antithesis_hits >= 2 or (antithesis_hits >= 1 and ai_punct_hits >= 1)) and hz >= 45:
         label = "AI_PERSONA_HINT"
         confidence = "medium"
@@ -158,7 +158,7 @@ def triage_account_timeline(posts: Sequence[str]) -> Dict[str, Any]:
         signals.append(f"L2 结尾固定互动钩子占比偏高 ({end_hook_cnt}/{n} = {end_hook_ratio*100:.0f}%)")
     if tpl_ratio >= 0.45:
         signals.append(f"L0 模板象限占比 {tpl_ratio*100:.0f}%")
-    if ai_ratio >= 0.35:
+    if ai_ratio >= 0.30:
         signals.append(f"L0/L1 AI 象限与修辞骨骼占比 {ai_ratio*100:.0f}%")
 
     if tpl_ratio >= 0.45:

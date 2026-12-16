@@ -142,18 +142,31 @@ class TestTingFengV6(unittest.TestCase):
         r_ok = tg.audit_prosody("夜风吹过窗棂，灯火微微一晃。", theta_override=good_pkg)
         self.assertEqual(r_ok["theta_name"], "Test-Paired-Theta")
 
-    def test_counterfactual_verified_suggestions(self) -> None:
-        txt = "众人立刻迅速彻底放弃对抗大帝。团队昨天进行了全面分析，随后汇总了项目延期的情况。"
+    def test_counterfactual_verified_suggestions_and_grammar_safety(self) -> None:
+        txt = "众人立刻迅速彻底放弃对抗大帝。团队昨天进行了全面分析，不过是权宜之计而已。"
         r = tg.audit_prosody(txt, profile="novel", suggest_counterfactuals=True)
         t4_issues = [x for x in r["hard_fails"] if x["code"] == "TONE4_HAMMER"]
-        self.assertTrue(t4_issues)
-        self.assertTrue(t4_issues[0].get("suggestions"))
+        self.assertTrue(t4_issues and t4_issues[0].get("suggestions"))
         self.assertLess(t4_issues[0]["suggestions"][0]["delta_load"], 0)
         self.assertTrue(t4_issues[0]["suggestions"][0]["verified"])
 
-        tail_issues = [x for x in r["soft_warnings"] if x["code"] == "TAIL_FOCUS_WEAK"]
-        self.assertTrue(tail_issues)
-        self.assertTrue(tail_issues[0].get("suggestions"))
+        # Safe deletion allowed for standalone trailing particle "而已"
+        tail_ok = [x for x in r["soft_warnings"] if x["code"] == "TAIL_FOCUS_WEAK"]
+        self.assertTrue(tail_ok and tail_ok[0].get("suggestions"))
+
+        # Must NOT blindly delete head-noun shell "的情况" or strip transitive verb "实现" or split "粗壮而绵长"
+        r_guard = tg.audit_prosody(
+            "这一举措实现了系统优化的目标，随后汇报了项目延期的情况，那膝盖就像被粗壮而绵长的树根给覆盖和缠绕住了。",
+            profile="novel",
+            suggest_counterfactuals=True,
+        )
+        for it in r_guard["hard_fails"] + r_guard["soft_warnings"]:
+            if it["code"] == "TAIL_FOCUS_WEAK" and "情况" in it["snippet"]:
+                self.assertFalse(it.get("suggestions"))
+            if it["code"] == "DE_NOMINAL" and it["snippet"].startswith("实现"):
+                self.assertFalse(it.get("suggestions"))
+            if it["code"] in ("BREATH_LONG", "BREATH_EXTREME") and it.get("suggestions"):
+                self.assertFalse(any("粗壮，而绵长" in s["replacement"] for s in it["suggestions"]))
 
     def test_three_layer_comment_triage_and_timeline(self) -> None:
         # Short comment must be honestly declined as SHORT_UNCERTAIN
@@ -179,16 +192,16 @@ class TestTingFengV6(unittest.TestCase):
         self.assertEqual(tl["account_verdict"], "LIKELY_AI_OR_PERSONA_BOT")
         self.assertGreaterEqual(tl["l2_cross_post"]["max_anchor_ratio"], 0.8)
 
-    def test_neural_hybrid_g2p_polyphones(self) -> None:
+    def test_neural_g2p_hook_and_clean_fallback(self) -> None:
         pys, backend = tn.neural_g2p_run("银行行长说这事行不行，音乐令人快乐。")
         self.assertEqual(len(pys), 18)
-        # 行长 -> hang2 zhang3; 音乐 -> yin1 yue4; 快乐 -> kuai4 le4
         self.assertTrue(pys[2].startswith("hang"))
         self.assertTrue(pys[12].startswith("yue"))
         self.assertTrue(pys[16].startswith("le"))
+        self.assertIn(backend, ("g2pw-onnx", "pypinyin-fallback"))
         r = tg.audit_prosody("银行行长说这事行不行，音乐令人快乐。", profile="novel", engine="neural")
         self.assertEqual(r["engine"], "neural")
-        self.assertIn(r["g2p_backend"], ("g2pw-onnx", "hybrid-phrase+g2pm", "pypinyin-fallback"))
+        self.assertIn(r["g2p_backend"], ("g2pw-onnx", "pypinyin-fallback"))
 
 
 if __name__ == "__main__":

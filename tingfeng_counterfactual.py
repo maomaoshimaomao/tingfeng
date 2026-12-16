@@ -80,8 +80,10 @@ TONE_SWAP_SYNONYMS: Dict[str, List[str]] = {
     "作出": [""],
 }
 
-PIVOT_COMMA_WORDS = ("却", "但", "而", "便", "就", "于是", "随后", "然而", "只是", "可是", "并且", "而且", "同时", "接着", "反而")
-NOM_STRIP_RE = re.compile(r"^(?:进行|实现|完成|展开|作出|予以)了?(?:一次|一番)?")
+# Only unambiguous 2-char clause-level conjunctions (never single-char 而/但/就/便 which split parallel modifiers)
+PIVOT_COMMA_WORDS = ("于是", "随后", "然而", "可是", "不过", "只是", "但是", "因此", "所以", "并且", "而且", "同时", "接着", "反而")
+# Only pure light-verb shells whose removal preserves a grammatical verb phrase (never strip 实现/完成/展开)
+NOM_STRIP_RE = re.compile(r"^(?:进行|予以|作出)了?(?:一次|一番)?")
 
 
 def _generate_local_candidates(code: str, snippet: str) -> List[Tuple[str, str]]:
@@ -99,11 +101,9 @@ def _generate_local_candidates(code: str, snippet: str) -> List[Tuple[str, str]]
         push(snippet[:-1], "去儿化")
 
     elif code == "TAIL_FOCUS_WEAK":
-        # Strip trailing empty shell like "的情况" / "的方面" / "而已"
-        stripped = re.sub(r"的(?:情况|问题|方面|状态|现象|过程|作用|意义|价值|影响|方式|手段|能力|水平|程度|趋势|结果|表现|特点|特征|因素|环节|基础|前提)(?:下|中)?$", "", snippet)
-        if stripped != snippet:
-            push(stripped, "剥除句尾空壳", allow_empty=True)
-        stripped2 = re.sub(r"(?:之一|而已|罢了)$", "", snippet)
+        # Only offer automatic 1-click deletion for standalone trailing hedges (而已/罢了);
+        # nouns like "的情况/的问题/的过程中" require human rephrasing of the governing verb/preposition.
+        stripped2 = re.sub(r"(?:而已|罢了)$", "", snippet)
         if stripped2 != snippet:
             push(stripped2, "删去弱虚尾词", allow_empty=True)
 
@@ -123,13 +123,14 @@ def _generate_local_candidates(code: str, snippet: str) -> List[Tuple[str, str]]
         for _, sp in best_splits[:2]:
             push(sp, "中段转折处补逗号气口")
 
-    # General synonym tone-swap search (works for TONE4_HAMMER, TONE3_RIGHT_JAM, HETEROTONE_ADJ, TONAL_MONOTONY)
-    for src, alts in TONE_SWAP_SYNONYMS.items():
-        if src in snippet:
-            for alt in alts:
-                cand = snippet.replace(src, alt, 1)
-                if cand and cand != snippet:
-                    push(cand, f"「{src}」→「{alt or '(删)'}」")
+    # Tone-swap synonym search ONLY for phonological/tonal collisions (never game structural shell rules!)
+    if code in ("TONE4_HAMMER", "TONE3_RIGHT_JAM", "HETEROTONE_ADJ", "TONAL_MONOTONY", "TONGUE_TWISTER", "PLOSIVE_POP_CLUSTER", "FRICATIVE_HISS_CLUSTER"):
+        for src, alts in TONE_SWAP_SYNONYMS.items():
+            if src in snippet:
+                for alt in alts:
+                    cand = snippet.replace(src, alt, 1)
+                    if cand and cand != snippet:
+                        push(cand, f"「{src}」→「{alt or '(删)'}」")
 
     return cands[:8]
 
