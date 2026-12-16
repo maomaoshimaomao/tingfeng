@@ -61,23 +61,31 @@ def _sigmoid_pct(logit: float) -> int:
 def compute_decoupled_subscores(
     feature_contributions: Sequence[Dict[str, Any]],
     intercept: float,
+    raw_phon_contributions: Sequence[Dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     """
     Decompose Axis B into 3 transparent, independently interpretable sub-scores:
-      - phon_only_similarity   : Punctuation-immune pure phonology + tone + UID (zero comma sensitivity)
+      - phon_only_similarity   : Strictly punctuation-independent pure phonology + tone + UID,
+                                 computed on a punctuation-stripped Hanzi stream when provided (Δ=0 under comma edits!)
       - punct_rhythm_similarity: Explicit punctuation & clause-length rhythm (CV / nPVI / MeanLen)
       - discourse_func_similarity: Function-word & register density (的 / modal clitics)
+      - punct_sandhi_divergence: |punct_aware_phon_logit - raw_stream_phon_logit| (how much commas alter sandhi/tone flow)
     """
+    phon_keys = ("t5_ratio", "t3_cluster_per_100", "tone_surprisal", "heterotone_syl_per_100", "uid_local_diff", "uid_surp_std")
     by_f = {c["feature"]: float(c["contrib_logit"]) for c in feature_contributions}
-    phon_logit = sum(
-        by_f.get(k, 0.0)
-        for k in ("t5_ratio", "t3_cluster_per_100", "tone_surprisal", "heterotone_syl_per_100", "uid_local_diff", "uid_surp_std")
-    )
+    punct_aware_phon = sum(by_f.get(k, 0.0) for k in phon_keys)
+    if raw_phon_contributions is not None:
+        by_raw = {c["feature"]: float(c["contrib_logit"]) for c in raw_phon_contributions}
+        phon_logit = sum(by_raw.get(k, 0.0) for k in phon_keys)
+    else:
+        phon_logit = punct_aware_phon
     punct_logit = sum(by_f.get(k, 0.0) for k in ("cv_iph", "npvi_iph", "mean_iph"))
     func_logit = sum(by_f.get(k, 0.0) for k in ("de_per_100", "modal_clitic_per_100"))
     return {
         "phon_only_logit": round(phon_logit, 3),
         "phon_only_similarity": _sigmoid_pct(intercept + phon_logit),
+        "punct_aware_phon_logit": round(punct_aware_phon, 3),
+        "punct_sandhi_divergence": round(abs(punct_aware_phon - phon_logit), 3),
         "punct_rhythm_logit": round(punct_logit, 3),
         "punct_rhythm_similarity": _sigmoid_pct(intercept + punct_logit),
         "discourse_func_logit": round(func_logit, 3),
@@ -194,23 +202,48 @@ def detect_rhythm_isomorphism(para_items: Sequence[Tuple[int, int, str]]) -> Dic
             "isomorphic_clusters": [],
         }
 
-    # Cap pairwise check to first 60 narration multi-clause paragraphs for guaranteed millisecond speed
-    sub = profiles[:60]
-    m = len(sub)
+    # Full-document coverage via overlapping sliding windows (win=30, stride=15) + global stratified sample
+    # Eliminates the old [:60] blind spot on long chapters while keeping O(N) bounded millisecond latency!
+    m = len(profiles)
     dtw_vals: List[float] = []
-    # Clique/seed-based clustering (avoids single-linkage transitive chaining FP on long books!)
-    adj: Dict[int, List[int]] = {i: [] for i in range(m)}
-    for i in range(m):
-        for j in range(i + 1, m):
-            d = _dtw_distance(sub[i]["norm"], sub[j]["norm"])
-            dtw_vals.append(d)
-            if d <= 0.065 and len(sub[i]["lens"]) == len(sub[j]["lens"]):
-                adj[i].append(j)
-                adj[j].append(i)
+    adj: Dict[int, Set[int]] = {i: set() for i in range(m)}
+
+    def compare_pair(i: int, j: int) -> None:
+        if j in adj[i]:
+            return
+        d = _dtw_distance(profiles[i]["norm"], profiles[j]["norm"])
+        dtw_vals.append(d)
+        # Require both normalized shape similarity (<=0.065) AND bounded absolute speed gap (<=40%)
+        avg_i = sum(profiles[i]["lens"]) / len(profiles[i]["lens"])
+        avg_j = sum(profiles[j]["lens"]) / len(profiles[j]["lens"])
+        speed_ratio = max(avg_i, avg_j) / max(1.0, min(avg_i, avg_j))
+        if d <= 0.065 and len(profiles[i]["lens"]) == len(profiles[j]["lens"]) and speed_ratio <= 1.45:
+            adj[i].add(j)
+            adj[j].add(i)
+
+    if m <= 50:
+        for i in range(m):
+            for j in range(i + 1, m):
+                compare_pair(i, j)
+    else:
+        # 1. Local overlapping sliding windows across the ENTIRE chapter (zero tail blind spot!)
+        win_sz, stride = 30, 15
+        for start in range(0, m, stride):
+            end = min(m, start + win_sz)
+            for i in range(start, end):
+                for j in range(i + 1, end):
+                    compare_pair(i, j)
+            if end == m:
+                break
+        # 2. Stratified global sample (up to 36 evenly spaced paragraphs across whole document)
+        step = max(1, m // 36)
+        sample_idxs = list(range(0, m, step))[:36]
+        for a_i in range(len(sample_idxs)):
+            for b_i in range(a_i + 1, len(sample_idxs)):
+                compare_pair(sample_idxs[a_i], sample_idxs[b_i])
 
     used: Set[int] = set()
     clusters: List[Dict[str, Any]] = []
-    # Sort seeds by degree descending; each cluster must be directly within d<=0.065 of its seed
     for seed in sorted(range(m), key=lambda k: -len(adj[k])):
         if seed in used:
             continue
@@ -219,10 +252,10 @@ def detect_rhythm_isomorphism(para_items: Sequence[Tuple[int, int, str]]) -> Dic
             members.sort()
             for u in members:
                 used.add(u)
-            sample_lens = ["/".join(str(x) for x in sub[k]["lens"]) for k in members[:4]]
+            sample_lens = ["/".join(str(x) for x in profiles[k]["lens"]) for k in members[:4]]
             clusters.append({
-                "paras": [sub[k]["para"] for k in members],
-                "lines": [sub[k]["line"] for k in members],
+                "paras": [profiles[k]["para"] for k in members],
+                "lines": [profiles[k]["line"] for k in members],
                 "count": len(members),
                 "sample_cadences": sample_lens,
             })
@@ -231,7 +264,8 @@ def detect_rhythm_isomorphism(para_items: Sequence[Tuple[int, int, str]]) -> Dic
     mean_dtw = round(statistics.mean(dtw_vals), 3) if dtw_vals else 0.0
     near_dup = round(sum(1 for d in dtw_vals if d < 0.14) / max(1, len(dtw_vals)), 3)
     return {
-        "narration_multi_clause_paras": len(profiles),
+        "narration_multi_clause_paras": m,
+        "coverage_pct": 100.0,
         "para_dtw_mean": mean_dtw,
         "near_dup_ratio": near_dup,
         "isomorphic_clusters": clusters[:3],

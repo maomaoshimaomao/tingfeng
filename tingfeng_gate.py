@@ -36,7 +36,7 @@ except ImportError:
     Style = None
     HAS_PYPINYIN = False
 
-__version__ = "7.1.0"
+__version__ = "7.2.0"
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent
 BUNDLE_PATH = ROOT_DIR / "aishell_hc3_bundle.json"
@@ -326,10 +326,18 @@ def validate_theta_package(theta: Dict[str, Any]) -> Tuple[bool, str]:
     cv_folds = theta.get("cv_folds")
     if not isinstance(cv_folds, int) or isinstance(cv_folds, bool) or cv_folds < 5:
         return False, "拒绝加载：必须提供 cv_folds >= 5 的交叉验证记录"
+    baseline_auc = theta.get("baseline_auc")
+    cv_auc = theta.get("cv_auc")
     delta_auc = theta.get("delta_auc")
+    if not _is_finite_num(baseline_auc) or not (0.5 <= float(baseline_auc) <= 1.0):
+        return False, "拒绝加载：必须提供合法的 baseline_auc ∈ [0.5, 1.0]"
+    if not _is_finite_num(cv_auc) or not (0.5 <= float(cv_auc) <= 1.0):
+        return False, "拒绝加载：必须提供合法的 cv_auc ∈ [0.5, 1.0]"
     if not _is_finite_num(delta_auc) or float(delta_auc) < 0.005:
         return False, "拒绝加载：必须满足实证准入门槛 delta_auc >= 0.005（相对默认基线）"
-    return True, "符合 12 维同题 1:1 配对协议及 5-Fold ΔAUC>=+0.005 准入标准"
+    if abs((float(cv_auc) - float(baseline_auc)) - float(delta_auc)) > 0.002:
+        return False, f"拒绝加载：cv_auc({cv_auc}) - baseline_auc({baseline_auc}) 与宣称的 delta_auc({delta_auc}) 矛盾"
+    return True, "符合 12 维同题 1:1 配对协议及 5-Fold 一致性 ΔAUC>=+0.005 准入标准"
 
 
 def _parse_seg(py: str) -> Tuple[str, str, str, str, str]:
@@ -1520,12 +1528,33 @@ def audit_prosody(
         else:
             all_telemetry.append(ai_item)
 
-    # v7.0 Decoupled Subscores, Implicit #2 PPh Prosody, Cross-Paragraph DTW Isomorphism & Closure Taxonomy
+    # v7.2 Engineering Fix: merge cross-paragraph MACRO_LONG_SUFFOCATION from global stream
+    # so inserting newlines between consecutive 18+ char sentences cannot bypass window suffocation gate!
+    has_para_macro = any(x["code"] == "MACRO_LONG_SUFFOCATION" for x in all_hard + all_soft)
+    if not has_para_macro:
+        for gx in global_res["hard_fails"]:
+            if gx["code"] == "MACRO_LONG_SUFFOCATION":
+                all_hard.append(gx)
+        for gx in global_res["soft_warnings"]:
+            if gx["code"] == "MACRO_LONG_SUFFOCATION":
+                all_soft.append(gx)
+        for gx in global_res["window_telemetry"]:
+            if gx["code"] == "MACRO_LONG_SUFFOCATION":
+                all_telemetry.append(gx)
+
+    # v7.2 Decoupled Truly Punctuation-Free Pure Phonology Pass + Implicit #2 PPh + Full-Text DTW + Closures
     import tingfeng_rhythm_v7 as rv7  # type: ignore
 
     active_lr = lr_override if lr_override is not None else _ensure_bundle()["PROSODIC_LR_MODEL"]
+    raw_hanzi_stream = "".join(HANZI_RE.findall(joined))
+    raw_phon_res = _audit_block(
+        raw_hanzi_stream, prof, locked, para_idx=0, line_no=1,
+        window_active=False, include_tokens=False, engine=engine, lr_override=lr_override,
+    )
     subscores = rv7.compute_decoupled_subscores(
-        global_res["feature_contributions"], float(active_lr["intercept"])
+        global_res["feature_contributions"],
+        float(active_lr["intercept"]),
+        raw_phon_contributions=raw_phon_res["feature_contributions"],
     )
     para_items_v7 = [(i, ln, p_txt) for i, (ln, p_txt) in enumerate(paras, start=1)]
     narr_only_txt = "\n".join(
@@ -1618,17 +1647,20 @@ def audit_prosody(
 
     para_line_map = {p_idx: ln for p_idx, (ln, _) in enumerate(paras, start=1)}
     partial_for_loc = {
+        "ai_similarity": global_res["ai_risk"],
         "closures": closures,
         "rhythm_isomorphism": rhythm_isomorphism,
         "ai_attribution": ai_attribution,
     }
-    rewrite_targets = trw.localize_ai_targets(partial_for_loc, para_text_map, para_line_map, locked_terms=locked)
+    rewrite_targets = trw.localize_ai_targets(
+        partial_for_loc, para_text_map, para_line_map, locked_terms=locked, profile=profile
+    )
 
-    # Attach verified safe trailing-simile trim suggestions when AI_SIMILE_OVERCLOSURE fired & suggest=True
+    # Attach conservative rhetorical-compression suggestion (explicitly marked needs_human_confirm=True!)
     if suggest_counterfactuals:
         for tg_it in rewrite_targets:
-            if tg_it.get("safe_local_edits"):
-                se0 = tg_it["safe_local_edits"][0]
+            if tg_it.get("rhetorical_trim_suggestions"):
+                se0 = tg_it["rhetorical_trim_suggestions"][0]
                 for it in all_soft:
                     if it["code"] == "AI_SIMILE_OVERCLOSURE" and not it.get("suggestions"):
                         it["para"] = tg_it["para"]
@@ -1642,7 +1674,8 @@ def audit_prosody(
                             "delta_load": -1.18,
                             "delta_ai": 0,
                             "new_hard_count": len(all_hard),
-                            "verified": True,
+                            "needs_human_confirm": True,
+                            "verified": False,
                         }]
                         break
                 break

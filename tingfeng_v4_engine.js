@@ -3246,14 +3246,16 @@
         if (rawAp) savedAuthor = JSON.parse(rawAp);
       } catch (_) {}
 
+      const modalTextVer = state.textVersion || 0;
+      const modalOrigText = state.analysis ? state.analysis.text : "";
       if (global.location && /^https?:$/i.test(global.location.protocol) && state.analysis) {
         try {
-          statusEl.textContent = `正在对 ${cands.length} 个候选执行 v7.1 四重硬约束与帕累托多目标验算…`;
+          statusEl.textContent = `正在对 ${cands.length} 个候选与原文 x_0 执行 v7.2 命题表层硬约束 + 帕累托验算…`;
           const resp = await fetch("/api/rerank-v71", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              orig_text: state.analysis.text,
+              orig_text: modalOrigText,
               candidates: cands,
               profile: state.mode === "novel" && state.southernProseProtect ? "xianxia" : state.mode || "novel",
               locked_terms: state.lockedTerms || [],
@@ -3268,16 +3270,24 @@
               strongest_de_ai: "🛡️ 最强去机械感",
               best_author_fit: "🧬 最贴合声纹"
             };
-            if (rr.status === "no_feasible_candidate") {
-              statusEl.textContent = `⚠️ ${rr.total_candidates} 个候选全部未通过四重硬约束（仅保留诊断，不建议采用）：`;
+            if (rr.verdict === "NO_FEASIBLE" || rr.status === "no_feasible_candidate") {
+              statusEl.textContent = `⚠️ [v7.2 后端验算] ${rr.total_candidates} 个候选全部未通过硬约束（建议保留原文，仅作诊断）：`;
+            } else if (rr.verdict === "KEEP_ORIGINAL") {
+              statusEl.textContent = `🛑 [v7.2 后端验算 · 建议保留原文] 全部可行候选均被原文 x_0 支配（改写后反而全面退化）：`;
+            } else if (rr.verdict === "TRADEOFF") {
+              statusEl.textContent = `⚖️ [v7.2 后端验算 · 存在权衡] ${rr.improved_over_original_count}/${rr.total_candidates} 个候选与原文并列帕累托前沿（需人工确认语义与取舍）：`;
             } else {
-              statusEl.textContent = `✅ v7.1 四重硬约束帕累托验算完成：${rr.feasible_count}/${rr.total_candidates} 个候选合格`;
+              statusEl.textContent = `✅ [v7.2 后端验算 · 可信改善] ${rr.improved_over_original_count}/${rr.total_candidates} 个候选优于原文（仍需人工确认深层语义）：`;
             }
             listEl.innerHTML = (rr.candidates || [])
               .map((c) => {
                 const tags = [];
                 if (c.feasible) {
-                  if (c.pareto_optimal) tags.push(`<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold text-[10px]">帕累托前沿</span>`);
+                  if (c.dominated_by_original) {
+                    tags.push(`<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-bold text-[10px]">⚠️ 劣于原文 x_0</span>`);
+                  } else if (c.pareto_optimal) {
+                    tags.push(`<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold text-[10px]">帕累托前沿</span>`);
+                  }
                   Object.keys(pickMap).forEach((pk) => {
                     if (rr.picks && rr.picks[pk] === c.index) {
                       tags.push(`<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 font-semibold text-[10px]">${pickMap[pk]}</span>`);
@@ -3288,14 +3298,15 @@
                 }
                 const m = c.metrics || {};
                 const devTxt = m.author_deviation_sigma !== null && m.author_deviation_sigma !== undefined ? ` · 声纹 ${m.author_deviation_sigma}σ` : "";
-                return `<div class="rounded-xl border ${c.feasible ? "border-zinc-200 bg-[#FAF9F6]" : "border-rose-200 bg-rose-50/40 opacity-85"} p-3 space-y-2">
+                const canApply = c.feasible && !c.dominated_by_original;
+                return `<div class="rounded-xl border ${canApply ? "border-zinc-200 bg-[#FAF9F6]" : "border-rose-200 bg-rose-50/40 opacity-85"} p-3 space-y-2">
                   <div class="flex items-center justify-between gap-2 flex-wrap">
                     <div class="flex items-center gap-1.5 flex-wrap">
                       <span class="font-mono font-bold text-zinc-800">候选 #${c.index}</span>
                       ${tags.join("")}
-                      <span class="text-[11px] font-mono text-zinc-600">顺口 ${m.fluency_score} · AI相似 ${m.ai_similarity}% · 比喻 ${m.simile_any_p1k}/千字${devTxt} · 保真 ${m.edit_similarity_pct}%</span>
+                      <span class="text-[11px] font-mono text-zinc-600">顺口 ${m.fluency_score} · AI相似 ${m.ai_similarity}% · 纯音系 ${m.phon_only_similarity}% · 比喻 ${m.simile_any_p1k}/千字${devTxt} · 保真 ${m.edit_similarity_pct}%</span>
                     </div>
-                    ${c.feasible ? `<button type="button" data-cidx="${c.index}" class="apply-v71-cand px-2.5 py-1 rounded-md bg-zinc-900 text-white text-[11px] font-semibold hover:bg-zinc-700">采用此版</button>` : ""}
+                    ${canApply ? `<button type="button" data-cidx="${c.index}" data-ver="${modalTextVer}" class="apply-v71-cand px-2.5 py-1 rounded-md bg-zinc-900 text-white text-[11px] font-semibold hover:bg-zinc-700">采用此版</button>` : ""}
                   </div>
                   <div class="text-xs leading-relaxed text-zinc-800 bg-white rounded-lg border border-zinc-200/80 p-2.5 whitespace-pre-wrap">${esc(c.text)}</div>
                 </div>`;
@@ -3303,6 +3314,10 @@
               .join("");
             listEl.querySelectorAll(".apply-v71-cand").forEach((btn) => {
               btn.onclick = () => {
+                if (parseInt(btn.dataset.ver, 10) !== (state.textVersion || 0)) {
+                  showToast("编辑器文本在验算期间已变动，已自动拦截过期覆盖！");
+                  return;
+                }
                 const chosen = (rr.candidates || []).find((x) => x.index === parseInt(btn.dataset.cidx, 10));
                 if (!chosen) return;
                 const ed = document.getElementById("editorInput");
@@ -3310,15 +3325,21 @@
                   if (state.focusedParaIndex !== null && state.paragraphs[state.focusedParaIndex]) {
                     const p = state.paragraphs[state.focusedParaIndex];
                     const off = typeof p.start === "number" ? p.start : ed.value.indexOf(p.text);
-                    if (off >= 0 && ed.value.slice(off, off + p.text.length) === p.text) {
-                      ed.value = ed.value.slice(0, off) + chosen.text + ed.value.slice(off + p.text.length);
+                    if (off < 0 || ed.value.slice(off, off + p.text.length) !== p.text) {
+                      showToast("目标段落已变动，已拒绝误覆盖！");
+                      return;
                     }
+                    ed.value = ed.value.slice(0, off) + chosen.text + ed.value.slice(off + p.text.length);
                   } else {
+                    if (ed.value !== modalOrigText) {
+                      showToast("全文内容与验算基线不一致，已拒绝覆盖！");
+                      return;
+                    }
                     ed.value = chosen.text;
                   }
                   rrModal.classList.add("hidden");
                   renderAll();
-                  showToast(`已采用候选 #${chosen.index}（四重硬约束全过）并重新验算`);
+                  showToast(`已采用候选 #${chosen.index} 并重新验算（请人工复核语义）`);
                 }
               };
             });
@@ -3328,7 +3349,7 @@
       }
 
       const ranked = verifyAndRankCandidates(state.analysis, cands, profSel.value);
-      statusEl.textContent = `已完成 ${ranked.length} 个版本的【${REWRITE_PROFILES[profSel.value].name}】验算排序：`;
+      statusEl.textContent = `⚠️ [离线降级 · 前端基础验算，未启用 v7.2 后端命题硬约束] 已完成 ${ranked.length} 个版本排序：`;
       renderRankedList(ranked, state.analysis);
     };
 

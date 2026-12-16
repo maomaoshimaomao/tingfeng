@@ -128,13 +128,14 @@ class TestTingFengV6(unittest.TestCase):
         bundle = tg._ensure_bundle()
         base = dict(bundle["PROSODIC_LR_MODEL"])
 
-        # Reject unpaired, empty features, zero stds, missing cv_folds, and insufficient delta_auc
+        # Reject unpaired, empty features, zero stds, missing cv_folds, contradictory cv_auc/delta_auc
         bad_cases = [
-            {"paired_protocol": False, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 5, "delta_auc": 0.02},
-            {"paired_protocol": True, "intercept": 0.0, "features": [], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 5, "delta_auc": 0.02},
-            {"paired_protocol": True, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": [0.0] * 12, "betas": base["betas"], "cv_folds": 5, "delta_auc": 0.02},
-            {"paired_protocol": True, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 5, "delta_auc": 0.0},
-            {"paired_protocol": True, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 3, "delta_auc": 0.02},
+            {"paired_protocol": False, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 5, "baseline_auc": 0.70, "cv_auc": 0.72, "delta_auc": 0.02},
+            {"paired_protocol": True, "intercept": 0.0, "features": [], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 5, "baseline_auc": 0.70, "cv_auc": 0.72, "delta_auc": 0.02},
+            {"paired_protocol": True, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": [0.0] * 12, "betas": base["betas"], "cv_folds": 5, "baseline_auc": 0.70, "cv_auc": 0.72, "delta_auc": 0.02},
+            {"paired_protocol": True, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 5, "baseline_auc": 0.70, "cv_auc": 0.70, "delta_auc": 0.0},
+            {"paired_protocol": True, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 3, "baseline_auc": 0.70, "cv_auc": 0.72, "delta_auc": 0.02},
+            {"paired_protocol": True, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 5, "baseline_auc": 0.70, "cv_auc": 0.0, "delta_auc": 0.01},
         ]
         for bad_pkg in bad_cases:
             ok, _ = tg.validate_theta_package(bad_pkg)
@@ -142,9 +143,9 @@ class TestTingFengV6(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tg.audit_prosody("夜风吹过窗棂。", theta_override=bad_pkg)
 
-        # Accept valid paired_protocol=True package with exact 12 features, positive stds, cv_folds>=5, delta_auc>=0.005
+        # Accept valid paired_protocol=True package with consistent baseline_auc/cv_auc/delta_auc
         good_pkg = dict(base)
-        good_pkg.update({"paired_protocol": True, "cv_folds": 5, "delta_auc": 0.012, "name": "Test-Paired-Theta"})
+        good_pkg.update({"paired_protocol": True, "cv_folds": 5, "baseline_auc": 0.707, "cv_auc": 0.719, "delta_auc": 0.012, "name": "Test-Paired-Theta"})
         ok2, _ = tg.validate_theta_package(good_pkg)
         self.assertTrue(ok2)
         r_ok = tg.audit_prosody("夜风吹过窗棂，灯火微微一晃。", theta_override=good_pkg)
@@ -366,6 +367,65 @@ class TestTingFengV7(unittest.TestCase):
         rr_none = trw.rerank_candidates_v71(orig, [cand_break_lock, cand_truncate], profile="novel")
         self.assertEqual(rr_none["status"], "no_feasible_candidate")
         self.assertEqual(rr_none["feasible_count"], 0)
+
+    def test_v72_round2_adversarial_p0_regressions(self) -> None:
+        import tingfeng_v7_rewriter as trw  # noqa: E402
+
+        # P0-1a: Deleting negation ("没有") must be rejected
+        r_neg = trw.rerank_candidates_v71("他没有把钥匙交给小王。", ["他把钥匙交给小王。"], profile="novel")
+        self.assertFalse(r_neg["candidates"][0]["feasible"])
+
+        # P0-1b: Swapping subject & object ("小王救了小李" -> "小李救了小王") must be rejected
+        r_swap = trw.rerank_candidates_v71("小王救了小李。", ["小李救了小王。"], profile="novel", locked_terms=["小王", "小李"])
+        self.assertFalse(r_swap["candidates"][0]["feasible"])
+
+        # P0-1c: Verbless truncation ("他一个艰难的决定。") must be rejected
+        r_verb = trw.rerank_candidates_v71("天色已经很晚了，他作出了一个艰难的决定。", ["天色已经很晚了，他一个艰难的决定。"], profile="novel")
+        self.assertFalse(r_verb["candidates"][0]["feasible"])
+
+        # P0-1d: Reversed quote order (”我回来了。“) must be rejected
+        r_qord = trw.rerank_candidates_v71("“我回来了。”", ["”我回来了。“"], profile="novel")
+        self.assertFalse(r_qord["candidates"][0]["feasible"])
+
+        # P0-2: Identity/clue/predicate "像是..." must NEVER trigger simile-trim suggestion
+        clue_paras = [
+            "在监控画面的最左边出现的那个人，像是失踪多年的哥哥。",
+            "昏暗走廊的门口站着一个人，像是父亲。",
+            "客厅冰冷的地板上有一摊液体，像是血。",
+            "她低着头坐在长椅角落里，像是在哭。",
+        ]
+        for p in clue_paras:
+            trims = trw.extract_rhetorical_simile_suggestions(p, [False] * len(p), [False] * len(p))
+            self.assertEqual(trims, [], f"Unsafe simile trim on identity/clue sentence: {p}")
+
+        # P0-3: Original x_0 competes on Pareto front -> strictly worse candidate MUST return KEEP_ORIGINAL!
+        orig_clean = "他站在门口等了一会儿。母亲已经把饭菜端上了桌。父亲还在屋外等人。"
+        worse_cand = "他站在门口等了一会儿，像是一场梦。母亲已经把饭菜端上了桌。父亲还在屋外等人。"
+        r_keep = trw.rerank_candidates_v71(orig_clean, [worse_cand], profile="novel")
+        self.assertEqual(r_keep["verdict"], "KEEP_ORIGINAL")
+        self.assertTrue(r_keep["keep_original_recommended"])
+        self.assertTrue(all(v is None for v in r_keep["picks"].values()))
+
+        # P0-4: True bit-for-bit punctuation invariance on sandhi boundary stress test!
+        s_with = "\n".join(["你好，我想问个问题。"] * 40)
+        s_without = "\n".join(["你好我想问个问题。"] * 40)
+        r_w = tg.audit_prosody(s_with, profile="novel")
+        r_wo = tg.audit_prosody(s_without, profile="novel")
+        self.assertEqual(r_w["subscores"]["phon_only_similarity"], r_wo["subscores"]["phon_only_similarity"])
+        self.assertEqual(r_w["subscores"]["phon_only_logit"], r_wo["subscores"]["phon_only_logit"])
+
+        # P0-5: Relocated hard fail (fixes old T4 hammer while introducing a DIFFERENT T4 hammer) must be rejected!
+        r_reloc = trw.rerank_candidates_v71(
+            "他立刻放弃对抗。母亲决定马上放弃上诉。",
+            ["他马上放弃对抗。母亲决定立刻放弃上诉。"],
+            profile="speech",
+        )
+        self.assertFalse(r_reloc["candidates"][0]["feasible"])
+
+        # Engineering Fix 1: Splitting consecutive 18-char sentences across newlines cannot bypass MACRO_LONG_SUFFOCATION!
+        nl_txt = "\n".join(["晚上九点父亲终于提着两袋苹果回到了家。"] * 90)
+        r_nl = tg.audit_prosody(nl_txt, profile="novel")
+        self.assertTrue(any(x["code"] == "MACRO_LONG_SUFFOCATION" for x in r_nl["hard_fails"]))
 
 
 if __name__ == "__main__":
