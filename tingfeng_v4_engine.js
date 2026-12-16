@@ -3227,17 +3227,108 @@
     });
 
     document.getElementById("copySinglePromptBtn").onclick = () => {
-      copyTextSafe(buildSinglePolishPrompt(state.analysis, profSel.value), "已复制修改指令");
+      const txt = (state.analysis && state.analysis.v5Backend && state.analysis.v5RepairPrompt) || buildSinglePolishPrompt(state.analysis, profSel.value);
+      copyTextSafe(txt, "已复制 v7.1 段落定点修改指令");
     };
     document.getElementById("copyK5PromptBtn").onclick = () => {
-      copyTextSafe(buildK5Prompt(state.analysis, profSel.value), "已复制 5 版本改写指令，生成后粘回下方验算即可");
+      const txt = (state.analysis && state.analysis.v5Backend && state.analysis.v5RepairPrompt) || buildK5Prompt(state.analysis, profSel.value);
+      copyTextSafe(txt, "已复制多取向定点改写指令，生成后粘回下方跑四重硬约束帕累托验算即可");
     };
-    document.getElementById("verifyManualBtn").onclick = () => {
+    document.getElementById("verifyManualBtn").onclick = async () => {
       const raw = document.getElementById("manualK5Input").value.trim();
       if (!raw) return showToast("请先粘贴修改后的文本");
       const cands = raw.split(/\r?\n-{3,}\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const statusEl = document.getElementById("rerankStatus");
+      const listEl = document.getElementById("rerankList");
+      let savedAuthor = null;
+      try {
+        const rawAp = global.localStorage && global.localStorage.getItem("tingfeng_author_profile_v1");
+        if (rawAp) savedAuthor = JSON.parse(rawAp);
+      } catch (_) {}
+
+      if (global.location && /^https?:$/i.test(global.location.protocol) && state.analysis) {
+        try {
+          statusEl.textContent = `正在对 ${cands.length} 个候选执行 v7.1 四重硬约束与帕累托多目标验算…`;
+          const resp = await fetch("/api/rerank-v71", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              orig_text: state.analysis.text,
+              candidates: cands,
+              profile: state.mode === "novel" && state.southernProseProtect ? "xianxia" : state.mode || "novel",
+              locked_terms: state.lockedTerms || [],
+              author_profile: savedAuthor
+            })
+          });
+          if (resp.ok) {
+            const rr = await resp.json();
+            const pickMap = {
+              minimal_edit: "✂️ 最小侵入",
+              most_fluent: "🌊 最自然顺口",
+              strongest_de_ai: "🛡️ 最强去机械感",
+              best_author_fit: "🧬 最贴合声纹"
+            };
+            if (rr.status === "no_feasible_candidate") {
+              statusEl.textContent = `⚠️ ${rr.total_candidates} 个候选全部未通过四重硬约束（仅保留诊断，不建议采用）：`;
+            } else {
+              statusEl.textContent = `✅ v7.1 四重硬约束帕累托验算完成：${rr.feasible_count}/${rr.total_candidates} 个候选合格`;
+            }
+            listEl.innerHTML = (rr.candidates || [])
+              .map((c) => {
+                const tags = [];
+                if (c.feasible) {
+                  if (c.pareto_optimal) tags.push(`<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold text-[10px]">帕累托前沿</span>`);
+                  Object.keys(pickMap).forEach((pk) => {
+                    if (rr.picks && rr.picks[pk] === c.index) {
+                      tags.push(`<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 font-semibold text-[10px]">${pickMap[pk]}</span>`);
+                    }
+                  });
+                } else {
+                  tags.push(`<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold text-[10px]">❌ 未过硬约束：${esc((c.violations || []).join("；"))}</span>`);
+                }
+                const m = c.metrics || {};
+                const devTxt = m.author_deviation_sigma !== null && m.author_deviation_sigma !== undefined ? ` · 声纹 ${m.author_deviation_sigma}σ` : "";
+                return `<div class="rounded-xl border ${c.feasible ? "border-zinc-200 bg-[#FAF9F6]" : "border-rose-200 bg-rose-50/40 opacity-85"} p-3 space-y-2">
+                  <div class="flex items-center justify-between gap-2 flex-wrap">
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                      <span class="font-mono font-bold text-zinc-800">候选 #${c.index}</span>
+                      ${tags.join("")}
+                      <span class="text-[11px] font-mono text-zinc-600">顺口 ${m.fluency_score} · AI相似 ${m.ai_similarity}% · 比喻 ${m.simile_any_p1k}/千字${devTxt} · 保真 ${m.edit_similarity_pct}%</span>
+                    </div>
+                    ${c.feasible ? `<button type="button" data-cidx="${c.index}" class="apply-v71-cand px-2.5 py-1 rounded-md bg-zinc-900 text-white text-[11px] font-semibold hover:bg-zinc-700">采用此版</button>` : ""}
+                  </div>
+                  <div class="text-xs leading-relaxed text-zinc-800 bg-white rounded-lg border border-zinc-200/80 p-2.5 whitespace-pre-wrap">${esc(c.text)}</div>
+                </div>`;
+              })
+              .join("");
+            listEl.querySelectorAll(".apply-v71-cand").forEach((btn) => {
+              btn.onclick = () => {
+                const chosen = (rr.candidates || []).find((x) => x.index === parseInt(btn.dataset.cidx, 10));
+                if (!chosen) return;
+                const ed = document.getElementById("editorInput");
+                if (ed) {
+                  if (state.focusedParaIndex !== null && state.paragraphs[state.focusedParaIndex]) {
+                    const p = state.paragraphs[state.focusedParaIndex];
+                    const off = typeof p.start === "number" ? p.start : ed.value.indexOf(p.text);
+                    if (off >= 0 && ed.value.slice(off, off + p.text.length) === p.text) {
+                      ed.value = ed.value.slice(0, off) + chosen.text + ed.value.slice(off + p.text.length);
+                    }
+                  } else {
+                    ed.value = chosen.text;
+                  }
+                  rrModal.classList.add("hidden");
+                  renderAll();
+                  showToast(`已采用候选 #${chosen.index}（四重硬约束全过）并重新验算`);
+                }
+              };
+            });
+            return;
+          }
+        } catch (_) {}
+      }
+
       const ranked = verifyAndRankCandidates(state.analysis, cands, profSel.value);
-      document.getElementById("rerankStatus").textContent = `已完成 ${ranked.length} 个版本的【${REWRITE_PROFILES[profSel.value].name}】验算排序：`;
+      statusEl.textContent = `已完成 ${ranked.length} 个版本的【${REWRITE_PROFILES[profSel.value].name}】验算排序：`;
       renderRankedList(ranked, state.analysis);
     };
 

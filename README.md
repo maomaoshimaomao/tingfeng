@@ -1,6 +1,6 @@
-# 听风 (TingFeng) v7.0 — 中文声韵、多尺度韵律结构与作者声纹计算文体学系统
+# 听风 (TingFeng) v7.1 — 中文声韵、多尺度韵律结构、作者声纹与受约束改写系统
 
-**听风 (TingFeng) v7.0** 是一套零 LLM、毫秒级的中文计算文体学与默读韵律诊断系统，现已形成三条相互独立的可解释主轴：
+**听风 (TingFeng) v7.1** 是一套零 LLM、毫秒级的中文计算文体学与受约束改写诊断系统，现已贯通 **检测 → 段落/句段定位 → 语法安全局部微调 → 四重硬约束帕累托多目标验算** 完整闭环，并形成三条独立主轴：
 - **轴 1 · 生理/默读顺口度 (`0–100`)**：这段文字读起来是否自然、有无客观发声与回视硬伤？
 - **轴 2 · AI 节律相似度与结构诊断 (`%` + 解耦子分)**：将**标点免疫纯音系子分**、**显性标点断句子分**、**去标点隐性 `#2 PPh` 韵律短语**、**跨段落 DTW 节奏同构**与**句尾/段落比喻与二元对立收束**拆层可解释呈现。
 - **轴 3 · 作者个人声纹偏离度 (`σ`)**：支持从作者本人的历史章节建立 12 维韵律与结构声纹基线，独立回答“这段文字是否还像这位作者自己写的”。
@@ -18,7 +18,11 @@
    - 专门捕捉现代前沿大模型在小说续写中“零声韵硬伤、过度流畅”却暴露机械感的深层结构特征：`AI_SIMILE_OVERCLOSURE`（密集装饰性比喻/拟物收束）与 `AI_BINARY_ANTITHESIS`（“不是A，更像是B / 说不上A，但B”对称二元对立骨架）。
 4. **作者个人声纹基线与偏离度引擎**（[tingfeng_author.py](tingfeng_author.py)）：
    - 仅需 ≥2 篇作者历史章节即可建立 12 维个人声纹 JSON（叙述分句均长、CV、nPVI、轻声/去声、语气词、比喻密度、段尾比喻、二元对立、跨段 DTW、段间波形 σ、去标点隐性 `#2 PPh` 变异度），输出综合偏离度 `σ` 与 Top-4 漂移维度解释；Web 端提供独立 **「🧬 作者声纹」** 页签并持久化至浏览器本地。
-5. **继承 v6.2 全部安全门禁与工程底座**：
+5. **v7.1 局部定位与四重硬约束帕累托改写重排**（[tingfeng_v7_rewriter.py](tingfeng_v7_rewriter.py)）：
+   - **高杠杆段落定位 (`rewrite_targets`)**：把比喻收束、二元对立、跨段 DTW 同构与 Axis B 主推手归拢到 Top-6 具体段落，生成只改指定段落的最小侵入改写指令；
+   - **装饰比喻尾句安全剪枝 (`extract_safe_simile_trims`)**：仅当章节触发 `AI_SIMILE_OVERCLOSURE` 时启用，严格限定引号外、独立逗号后、前句 ≥10 字完整主谓，实测真实语料语法通顺率 `100%`；
+   - **四重硬约束帕累托多目标重排 (`/api/rerank-v71`)**：强制校验 `锁定词/书名零破坏` + `零新增硬伤` + `篇幅漂移 <= 25%` + `引号与标点合法`，在可行解中沿「顺口度 / 去机械感 / 作者声纹贴合度 / 最小侵入编辑」计算 Pareto 前沿并给出 4 种取向推荐；全不合格时诚实降级为只诊断不强推。
+6. **继承 v6.2 全部安全门禁与工程底座**：
    - 全链路锁定保护（《书名》与 `--locked` 零穿透）+ 前端绝对偏移 `(absStart, absEnd)` 精确替换 + 语法安全反事实替换 + Axis B 12 维特征与段落归因 + 严格 `validate_theta_package()` 参数包准入 + 可选 `edge-tts` WordBoundary 声学停顿探针 + 独立三层评论筛查。
 
 ---
@@ -126,18 +130,19 @@ python -m unittest discover -s tests -v
 
 ```text
 .
-├── tingfeng_gate.py           # v7.0 单源音系与计算文体学主引擎（CLI + Python 模块）
+├── tingfeng_gate.py           # v7.1 单源音系与计算文体学主引擎（CLI + Python 模块）
 ├── tingfeng_rhythm_v7.py      # v7.0 解耦纯音系、隐性 #2 PPh 边界、跨段 DTW 同构与收束分类
 ├── tingfeng_author.py         # v7.0 12 维作者个人声纹基线建模与偏离度引擎
+├── tingfeng_v7_rewriter.py    # v7.1 高杠杆段落定位、安全比喻剪枝与四重硬约束帕累托多目标重排
 ├── tingfeng_counterfactual.py # 语法安全反事实最小替换搜索与内存复验引擎
 ├── tingfeng_triage.py         # 独立三层评论/账号时间线来源边界诊断（L0/L1/L2）
 ├── tingfeng_neural.py         # 可选 g2pW 神经多音字钩子与 edge-tts WordBoundary 停顿探针
-├── tingfeng_v4_server.py      # aiohttp 本地服务端（托管 UI + /api/audit-v7 /author-profile /triage）
-├── index.html                 # 本地 Web 诊断台（三轴指标 + 作者声纹页签 + 反事实精确替换）
-├── tingfeng_v4_engine.js      # 前端交互、精确偏移替换、高亮、红绿 Diff 与离线回退引擎
+├── tingfeng_v4_server.py      # aiohttp 本地服务端（/api/audit-v7 /rerank-v71 /author-profile /triage）
+├── index.html                 # 本地 Web 诊断台（三轴指标 + 作者声纹页签 + 帕累托验算弹窗）
+├── tingfeng_v4_engine.js      # 前端交互、精确偏移替换、高亮、帕累托多目标验算与离线回退引擎
 ├── aishell_hc3_bundle.json    # AISHELL-3 + HC3 实测声韵词表与回归参数（Python）
 ├── aishell_hc3_bundle.js      # 同源词表与回归参数（浏览器端）
-├── tests/test_tingfeng.py     # 22 项自包含单元测试套件（覆盖 P0 防回归与 v7.0 全部模块）
+├── tests/test_tingfeng.py     # 24 项自包含单元测试套件（覆盖 P0 防回归与 v7.0/v7.1 对抗测试）
 ├── requirements.txt
 └── LICENSE                    # MIT
 ```

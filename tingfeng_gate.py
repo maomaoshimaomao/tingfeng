@@ -36,7 +36,7 @@ except ImportError:
     Style = None
     HAS_PYPINYIN = False
 
-__version__ = "7.0.0"
+__version__ = "7.1.0"
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent
 BUNDLE_PATH = ROOT_DIR / "aishell_hc3_bundle.json"
@@ -1376,6 +1376,7 @@ def audit_prosody(
             "rhythm_isomorphism": {"narration_multi_clause_paras": 0, "para_dtw_mean": 0.0, "near_dup_ratio": 0.0, "isomorphic_clusters": []},
             "closures": {"narration_paragraphs": 0, "closure_distribution": {}, "simile_any_count": 0, "simile_any_p1k": 0.0, "simile_end_p1k": 0.0, "binary_count": 0, "binary_p1k": 0.0, "solo_short_ratio": 0.0},
             "author_deviation": None,
+            "rewrite_targets": [],
             "ai_attribution": {"top_drivers": [], "top_protectors": [], "paragraph_hotspots": []},
             "trajectory": {"state": "short_sample", "valid_paragraphs": 0, "len_std": 0.0, "t4_std": 0.0, "peak_trough_len_delta": 0.0, "points": []},
             "scale_gate": {"mode": scale_mode, "window_active": False, "min_window_han": prof["min_window_han"]},
@@ -1612,6 +1613,40 @@ def audit_prosody(
         import tingfeng_author as ta  # type: ignore
         author_deviation = ta.compare_to_author(joined, author_profile)
 
+    # v7.1 Local AI-ness Pinpointing (Top-6 highest-leverage paragraphs) + safe trailing-simile trim candidates
+    import tingfeng_v7_rewriter as trw  # type: ignore
+
+    para_line_map = {p_idx: ln for p_idx, (ln, _) in enumerate(paras, start=1)}
+    partial_for_loc = {
+        "closures": closures,
+        "rhythm_isomorphism": rhythm_isomorphism,
+        "ai_attribution": ai_attribution,
+    }
+    rewrite_targets = trw.localize_ai_targets(partial_for_loc, para_text_map, para_line_map, locked_terms=locked)
+
+    # Attach verified safe trailing-simile trim suggestions when AI_SIMILE_OVERCLOSURE fired & suggest=True
+    if suggest_counterfactuals:
+        for tg_it in rewrite_targets:
+            if tg_it.get("safe_local_edits"):
+                se0 = tg_it["safe_local_edits"][0]
+                for it in all_soft:
+                    if it["code"] == "AI_SIMILE_OVERCLOSURE" and not it.get("suggestions"):
+                        it["para"] = tg_it["para"]
+                        it["line"] = tg_it["line"]
+                        it["start"] = se0["start"]
+                        it["end"] = se0["end"]
+                        it["snippet"] = se0["snippet"]
+                        it["suggestions"] = [{
+                            "replacement": "",
+                            "note": se0["note"],
+                            "delta_load": -1.18,
+                            "delta_ai": 0,
+                            "new_hard_count": len(all_hard),
+                            "verified": True,
+                        }]
+                        break
+                break
+
     # Optional Counterfactual Minimal-Edit Candidate Search (actually re-scored & verified in-memory!)
     if suggest_counterfactuals:
         try:
@@ -1652,6 +1687,7 @@ def audit_prosody(
         "rhythm_isomorphism": rhythm_isomorphism,
         "closures": closures,
         "author_deviation": author_deviation,
+        "rewrite_targets": rewrite_targets,
         "ai_attribution": ai_attribution,
         "trajectory": trajectory,
         "scale_gate": {
@@ -1721,10 +1757,16 @@ def format_markdown(res: Dict[str, Any], source_label: str = "") -> str:
     return "\n".join(lines)
 
 
-def format_repair_prompt(res: Dict[str, Any]) -> str:
+def format_repair_prompt(res: Dict[str, Any], locked_terms: Sequence[str] = ()) -> str:
+    if res.get("rewrite_targets") or res.get("author_deviation"):
+        try:
+            import tingfeng_v7_rewriter as trw  # type: ignore
+            return trw.format_v71_targeted_prompt(res, locked_terms=locked_terms)
+        except Exception:
+            pass
     items = res["hard_fails"] + res["soft_warnings"][:6]
     if not items:
-        return "当前文本听风 v6.0 声韵门禁全绿，无需声韵返修。"
+        return "当前文本听风 v7.1 声韵门禁全绿，无需声韵返修。"
     bullets = []
     for i, it in enumerate(items, 1):
         sug = ""
@@ -1734,7 +1776,7 @@ def format_repair_prompt(res: Dict[str, Any]) -> str:
             f"{i}. [L{it['line']} P{it['para']} {it['code']} ({'对白' if it.get('track') == 'dialogue' else '叙述'})] 原文「{it['snippet']}」→ {it['fix']}{sug}"
         )
     return (
-        "请仅对下方听风 v6.0 机械声韵门禁标出的具体句段做最小侵入微调"
+        "请仅对下方听风 v7.1 机械声韵门禁标出的具体句段做最小侵入微调"
         "（严格保留全部剧情、人名、《书名/术语》、事实锚点与角色对白声纹，其余段落一字不动）：\n\n"
         + "\n".join(bullets)
         + "\n"

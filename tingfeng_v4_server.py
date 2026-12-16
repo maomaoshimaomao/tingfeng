@@ -924,6 +924,38 @@ async def handle_author_compare(request: web.Request) -> web.Response:
         return web.json_response({"error": str(exc)}, status=400)
 
 
+async def handle_rerank_v71(request: web.Request) -> web.Response:
+    try:
+        import tingfeng_v7_rewriter as trw  # type: ignore
+        payload = await request.json()
+        orig_text = str(payload.get("orig_text", ""))
+        candidates = payload.get("candidates", [])
+        if not isinstance(candidates, list) or not candidates:
+            return web.json_response({"error": "candidates 必须为非空字符串列表"}, status=400)
+        profile = str(payload.get("profile", "novel"))
+        if profile not in tg.PROFILES:
+            profile = "novel"
+        locked_raw = payload.get("locked_terms", [])
+        locked_terms = (
+            [str(x).strip() for x in locked_raw if str(x).strip()]
+            if isinstance(locked_raw, list)
+            else [x.strip() for x in re.split(r"[,，]", str(locked_raw)) if x.strip()]
+        )
+        ap = payload.get("author_profile")
+        if ap is not None and not isinstance(ap, dict):
+            ap = None
+        loop = asyncio.get_running_loop()
+        res = await loop.run_in_executor(
+            None,
+            lambda: trw.rerank_candidates_v71(
+                orig_text, [str(c) for c in candidates], profile=profile, locked_terms=locked_terms, author_profile=ap
+            ),
+        )
+        return web.json_response(res)
+    except Exception as exc:
+        return web.json_response({"error": str(exc)}, status=500)
+
+
 async def handle_index(request: web.Request) -> web.StreamResponse:
     idx_path = ROOT_DIR / "index.html"
     if not idx_path.exists():
@@ -940,6 +972,7 @@ def create_app() -> web.Application:
     app.router.add_post("/api/audit-v7", handle_audit_v5)
     app.router.add_post("/api/author-profile/build", handle_author_build)
     app.router.add_post("/api/author-profile/compare", handle_author_compare)
+    app.router.add_post("/api/rerank-v71", handle_rerank_v71)
     app.router.add_post("/api/triage-comments", handle_triage_comments)
     app.router.add_post("/api/acoustic-pause", handle_acoustic_pause)
     app.router.add_post("/api/syntax-probe", handle_syntax_probe)

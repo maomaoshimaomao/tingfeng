@@ -304,6 +304,69 @@ class TestTingFengV7(unittest.TestCase):
         r_drift = tg.audit_prosody(drifted, profile="novel", author_profile=ap)
         self.assertGreater(r_drift["author_deviation"]["deviation_sigma"], 2.0)
 
+    def test_v71_localization_and_safe_simile_trim(self) -> None:
+        txt = "\n".join([
+            "太阳沉到屋顶线以下，天色从橙红过渡成一层深紫，像一块被水洗旧了的绒布。",
+            "雨滴顺着屋檐滴下来，砸在青石地面上，啪嗒啪嗒，像某种不肯结束的节拍。",
+            "走廊灯光落在地板上，不是冷清，更像是一种不需要解释的迟疑。",
+            "她的头发湿漉漉贴在脸颊两侧，像两条黑色的绶带。",
+        ])
+        r = tg.audit_prosody(txt, profile="novel", scale_mode="window_force", suggest_counterfactuals=True)
+        self.assertTrue(r["rewrite_targets"])
+        self.assertTrue(any(t["safe_local_edits"] for t in r["rewrite_targets"]))
+        # Must attach verified trailing-simile trim to AI_SIMILE_OVERCLOSURE
+        sim_issues = [x for x in r["soft_warnings"] if x["code"] == "AI_SIMILE_OVERCLOSURE"]
+        self.assertTrue(sim_issues and sim_issues[0].get("suggestions"))
+        self.assertEqual(sim_issues[0]["suggestions"][0]["replacement"], "")
+
+    def test_v71_multiobj_reranker_4_hard_constraints_and_pareto(self) -> None:
+        import tingfeng_v7_rewriter as trw  # noqa: E402
+
+        orig = (
+            "他在书桌前翻开《旧城纪事》，窗外太阳沉到屋顶线以下，天色从橙红过渡成一层深紫，像一块被水洗旧了的绒布。\n"
+            "雨滴顺着屋檐落下来，砸在石板上啪嗒作响，像某种不肯结束的节拍。\n"
+            "他站在廊下，不是害怕，更像是一种不需要解释的迟疑，手里还攥着那把老铜钥匙。"
+        )
+        # 6 adversarial candidates testing all 4 hard constraints + Pareto selection
+        cand_break_lock = orig.replace("《旧城纪事》", "那本旧书")
+        cand_truncate = "他在书桌前翻开《旧城纪事》，关上了灯。"
+        cand_new_hard = orig.replace("雨滴顺着屋檐落下来", "众人立刻迅速彻底放弃对抗大帝")
+        cand_bad_punct = orig.replace("绒布。", "绒布，。").replace("《旧城纪事》", "《旧城纪事》“")
+        cand_surgical = (
+            "他在书桌前翻开《旧城纪事》，窗外太阳沉到屋顶线以下，天色从橙红过渡成一层深紫，远处的楼影渐渐暗了。\n"
+            "雨滴顺着屋檐落下来，砸在石板上啪嗒作响，水花溅湿了阶前的青苔。\n"
+            "他站在廊下停了半秒，没急着推门进屋，手里还攥着那把老铜钥匙。"
+        )
+        cand_heavy_paraphrase = (
+            "天快黑了，他回到屋里坐下，随手拿过桌上的《旧城纪事》翻了几页，外面云层颜色压得很低。\n"
+            "檐角积水一滴一滴摔在青砖上，声音闷闷的，院子里早就安静下来了。\n"
+            "他在门边站了一会儿没动，掌心还紧紧握着那把发凉的老铜钥匙。"
+        )
+
+        rr = trw.rerank_candidates_v71(
+            orig,
+            [cand_break_lock, cand_truncate, cand_new_hard, cand_bad_punct, cand_surgical, cand_heavy_paraphrase],
+            profile="novel",
+            locked_terms=["老铜钥匙"],
+        )
+        by_idx = {c["index"]: c for c in rr["candidates"]}
+        # First 4 MUST be rejected as infeasible!
+        self.assertFalse(by_idx[1]["feasible"])
+        self.assertFalse(by_idx[2]["feasible"])
+        self.assertFalse(by_idx[3]["feasible"])
+        self.assertFalse(by_idx[4]["feasible"])
+        # Last 2 MUST pass all 4 hard constraints!
+        self.assertTrue(by_idx[5]["feasible"])
+        self.assertTrue(by_idx[6]["feasible"])
+        self.assertEqual(rr["feasible_count"], 2)
+        # Cand 5 (minimal surgical edit) must win minimal_edit pick!
+        self.assertEqual(rr["picks"]["minimal_edit"], 5)
+
+        # If ALL candidates fail hard constraints -> honest diagnostic-only fallback
+        rr_none = trw.rerank_candidates_v71(orig, [cand_break_lock, cand_truncate], profile="novel")
+        self.assertEqual(rr_none["status"], "no_feasible_candidate")
+        self.assertEqual(rr_none["feasible_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
