@@ -36,7 +36,7 @@ except ImportError:
     Style = None
     HAS_PYPINYIN = False
 
-__version__ = "6.1.0"
+__version__ = "6.2.0"
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent
 BUNDLE_PATH = ROOT_DIR / "aishell_hc3_bundle.json"
@@ -278,19 +278,58 @@ def _ensure_bundle() -> Dict[str, Any]:
     return _BUNDLE
 
 
+FEATURE_META_ZH: Dict[str, Tuple[str, str]] = {
+    "cv_iph": ("分句长度变异度 CV", "拉大长短句落差（如把部分 12~16 字中长句压成 4~7 字短句）"),
+    "npvi_iph": ("相邻分句长度跃变 nPVI", "打破相邻句等长或规律交替，引入不对称断句"),
+    "mean_iph": ("平均分句长度", "调整分句整体跨度，避免通篇保持同一字数区间"),
+    "de_per_100": ("“的”字密度", "精简多余“的”字定语，改用动词直接驱动"),
+    "t5_ratio": ("轻声缓冲比例", "在自然语境补入轻声助词/叠词，消解字字重读的书面硬感"),
+    "modal_clitic_per_100": ("语气助词密度", "适当恢复自然口语或叙述语气的虚词节奏"),
+    "uid_local_diff": ("相邻音节信息量波动", "打破过于平滑的书面选词，交替使用具象词与日常词"),
+    "uid_surp_std": ("音节信息量离散度", "减少抽象高频书面套话堆叠"),
+    "heterotone_syl_per_100": ("异调同音密度", "错开相邻同音不同调音节"),
+    "t3_cluster_per_100": ("三声连读簇密度", "用平声词打断连续上声拥堵"),
+    "final_tone_rep": ("句尾同调重复率", "微调连续分句的结尾字声调"),
+    "tone_surprisal": ("声调转移惊异度", "丰富声调平仄起伏组合"),
+}
+
+LOCK_PROTECTED_CODES: Set[str] = {
+    "DE_NOMINAL", "DE_TRANSLATIONESE", "TAIL_FOCUS_WEAK", "REGIONAL_ERHUA",
+    "TONE4_HAMMER", "TONE3_RIGHT_JAM", "HETEROTONE_ADJ", "TONAL_MONOTONY",
+    "ASSONANCE_IPA_CLUSTER", "TONGUE_TWISTER", "PLOSIVE_POP_CLUSTER", "FRICATIVE_HISS_CLUSTER",
+}
+
+
+def _is_finite_num(x: Any) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+
+
 def validate_theta_package(theta: Dict[str, Any]) -> Tuple[bool, str]:
-    """Enforce strict same-era topic-matched 1:1 paired protocol before accepting any custom θ_genre."""
+    """Enforce strict same-era topic-matched 1:1 paired protocol, exact 12-dim schema, non-zero stds, and 5-fold ΔAUC>=0.005."""
     if not isinstance(theta, dict):
         return False, "θ 参数必须是 JSON 对象"
     if theta.get("paired_protocol") is not True:
         return False, "拒绝加载：缺少 paired_protocol=true（严禁使用跨年代无配对语料训练回归权重）"
+    bundle = _ensure_bundle()
+    expected_features = list(bundle["PROSODIC_LR_MODEL"]["features"])
+    feats = theta.get("features")
+    if not isinstance(feats, list) or feats != expected_features:
+        return False, f"拒绝加载：features 必须与标准 12 维特征名严格一致（长度 {len(expected_features)}）"
     for k in ("means", "stds", "betas"):
         v = theta.get(k)
-        if not isinstance(v, list) or len(v) != 12:
-            return False, f"字段 {k} 必须为长度 12 的数值列表"
-    if not isinstance(theta.get("intercept"), (int, float)):
-        return False, "缺少数值型 intercept"
-    return True, "符合 12 维同题 1:1 配对协议"
+        if not isinstance(v, list) or len(v) != 12 or not all(_is_finite_num(item) for item in v):
+            return False, f"拒绝加载：字段 {k} 必须为长度 12 的有限数值列表"
+    if any(float(s) <= 1e-6 for s in theta["stds"]):
+        return False, "拒绝加载：stds 中存在 <= 0 的非法标准差（会导致标准化除零崩溃）"
+    if not _is_finite_num(theta.get("intercept")):
+        return False, "拒绝加载：缺少有限数值型 intercept"
+    cv_folds = theta.get("cv_folds")
+    if not isinstance(cv_folds, int) or isinstance(cv_folds, bool) or cv_folds < 5:
+        return False, "拒绝加载：必须提供 cv_folds >= 5 的交叉验证记录"
+    delta_auc = theta.get("delta_auc")
+    if not _is_finite_num(delta_auc) or float(delta_auc) < 0.005:
+        return False, "拒绝加载：必须满足实证准入门槛 delta_auc >= 0.005（相对默认基线）"
+    return True, "符合 12 维同题 1:1 配对协议及 5-Fold ΔAUC>=+0.005 准入标准"
 
 
 def _parse_seg(py: str) -> Tuple[str, str, str, str, str]:
@@ -686,6 +725,9 @@ def _audit_block(
         cog_load: float = 1.0,
         familiarity_discounted: bool = False,
     ) -> None:
+        # Unified global lock enforcement: never emit lexical/phonological issues intersecting 《titles》 or locked terms
+        if code in LOCK_PROTECTED_CODES and any(locked_mask[max(0, s_idx) : min(n_txt, e_idx)]):
+            return
         item = {
             "severity": severity,
             "code": code,
@@ -1192,11 +1234,26 @@ def _audit_block(
         "final_tone_rep": final_rep, "tone_surprisal": tone_surp_mean,
     }
     logit = float(lr["intercept"])
+    feature_contribs: List[Dict[str, Any]] = []
     for i, fn in enumerate(lr["features"]):
         z = max(-3.2, min(3.2, (feat_map[fn] - lr["means"][i]) / lr["stds"][i]))
-        logit += z * lr["betas"][i]
+        c_logit = z * lr["betas"][i]
+        logit += c_logit
+        zh_label, hint = FEATURE_META_ZH.get(fn, (fn, "调整该项韵律分布"))
+        feature_contribs.append({
+            "feature": fn,
+            "label": zh_label,
+            "value": round(float(feat_map[fn]), 3),
+            "baseline_mean": round(float(lr["means"][i]), 3),
+            "z_score": round(float(z), 2),
+            "beta": round(float(lr["betas"][i]), 4),
+            "contrib_logit": round(float(c_logit), 3),
+            "action_hint": hint,
+        })
+    feature_contribs.sort(key=lambda x: -x["contrib_logit"])
     ai_risk = round(100.0 / (1.0 + math.exp(-logit))) if total_hz else 0
-    ci_hw = 0 if (total_hz == 0 or (m_cl > 5 and total_hz >= 70)) else round(18.0 / math.sqrt(max(1.0, m_cl / 2.0)))
+    # Smooth sample-size uncertainty half-width (never claims fake ±0% on non-empty text)
+    ci_hw = 0 if total_hz == 0 else max(3, round(18.0 / math.sqrt(max(1.0, m_cl / 2.0))))
 
     narr_lens = [c["hanzi_count"] for c in clauses if c["track"] == "narration" and c["hanzi_count"] > 0]
     dlg_lens = [c["hanzi_count"] for c in clauses if c["track"] == "dialogue" and c["hanzi_count"] > 0]
@@ -1223,7 +1280,9 @@ def _audit_block(
         "focus_gain": focus_gain,
         "fluency_score": fluency,
         "ai_risk": ai_risk,
+        "ai_similarity": ai_risk,
         "ci_half_width": ci_hw,
+        "feature_contributions": feature_contribs,
         "hard_fails": hard_fails,
         "soft_warnings": soft_warnings,
         "window_telemetry": window_telemetry,
@@ -1309,8 +1368,9 @@ def audit_prosody(
         return {
             "version": __version__, "engine": engine, "g2p_backend": "pypinyin",
             "theta_name": theta_name, "pass": True, "profile": profile, "profile_name": prof["name"],
-            "total_hanzi": 0, "paragraphs_count": 0, "fluency_score": 100, "ai_risk": 0,
+            "total_hanzi": 0, "paragraphs_count": 0, "fluency_score": 100, "ai_risk": 0, "ai_similarity": 0,
             "focus_gain": 0.0,
+            "ai_attribution": {"top_drivers": [], "top_protectors": [], "paragraph_hotspots": []},
             "trajectory": {"state": "short_sample", "valid_paragraphs": 0, "len_std": 0.0, "t4_std": 0.0, "peak_trough_len_delta": 0.0, "points": []},
             "scale_gate": {"mode": scale_mode, "window_active": False, "min_window_han": prof["min_window_han"]},
             "tracks": {"narration": {"hanzi": 0, "avg_len": 0.0}, "dialogue": {"hanzi": 0, "avg_len": 0.0}},
@@ -1338,6 +1398,7 @@ def audit_prosody(
     hotspots: List[Dict[str, Any]] = []
     para_views: List[Dict[str, Any]] = []
     traj_points: List[Dict[str, Any]] = []
+    para_ai_candidates: List[Dict[str, Any]] = []
     para_text_map: Dict[int, str] = {}
 
     for p_idx, (line_no, p_txt) in enumerate(paras, start=1):
@@ -1349,6 +1410,22 @@ def audit_prosody(
         all_hard.extend(pr["hard_fails"])
         all_soft.extend(pr["soft_warnings"])
         all_telemetry.extend(pr["window_telemetry"])
+
+        p_top = pr["feature_contributions"][0] if pr.get("feature_contributions") else None
+        if pr["total_hanzi"] >= 18:
+            para_ai_candidates.append({
+                "para": p_idx,
+                "line": line_no,
+                "hanzi": pr["total_hanzi"],
+                "ai_similarity": pr["ai_risk"],
+                "avg_len": pr["avg_clause_len"],
+                "cv": pr["cv"],
+                "t5_pct": pr["t5_pct"],
+                "top_driver": p_top["label"] if p_top else "",
+                "top_driver_logit": p_top["contrib_logit"] if p_top else 0.0,
+                "action_hint": p_top["action_hint"] if p_top else "",
+                "preview": p_txt[:34] + ("…" if len(p_txt) > 34 else ""),
+            })
 
         traj_points.append({
             "para": p_idx,
@@ -1399,19 +1476,35 @@ def audit_prosody(
         else:
             all_telemetry.append(flat_item)
 
+    top_drivers = [x for x in global_res["feature_contributions"] if x["contrib_logit"] > 0.05][:4]
+    top_protectors = sorted(
+        [x for x in global_res["feature_contributions"] if x["contrib_logit"] < -0.05],
+        key=lambda x: x["contrib_logit"],
+    )[:3]
+    para_ai_candidates.sort(key=lambda x: (-x["ai_similarity"], -x["top_driver_logit"]))
+    ai_attribution = {
+        "top_drivers": top_drivers,
+        "top_protectors": top_protectors,
+        "paragraph_hotspots": para_ai_candidates[:5],
+    }
+
     if global_res["ai_risk"] >= prof["ai_window_warn"]:
+        drv_str = "、".join(f"{d['label']}({d['contrib_logit']:+.2f})" for d in top_drivers[:2]) or "节律整体均匀"
+        hot_p_str = " / ".join(f"P{h['para']}(L{h['line']}, {h['ai_similarity']}%)" for h in para_ai_candidates[:3])
+        fix_str = top_drivers[0]["action_hint"] if top_drivers else "拉大长短句落差、减少等长排比"
         ai_item = {
             "severity": "soft" if window_active else "telemetry",
             "code": "HIGH_AI_RHYTHM_WINDOW",
             "track": "all",
             "scale": "window",
-            "para": 0,
-            "line": 1,
+            "para": para_ai_candidates[0]["para"] if para_ai_candidates else 0,
+            "line": para_ai_candidates[0]["line"] if para_ai_candidates else 1,
             "start": 0,
-            "end": min(32, len(joined)),
-            "snippet": joined[:32] + ("…" if len(joined) > 32 else ""),
-            "reason": f"整窗 AI 节律后验偏高 ({global_res['ai_risk']}%，CV={global_res['cv']:.2f}，nPVI={global_res['npvi']})",
-            "fix": "拉大长短句落差、减少等长排比与形式动词壳，补充动作细节与自然气口变化。",
+            "end": min(32, len(para_text_map.get(para_ai_candidates[0]["para"], joined)) if para_ai_candidates else len(joined)),
+            "snippet": (para_text_map[para_ai_candidates[0]["para"]][:32] + "…") if para_ai_candidates else (joined[:32] + ("…" if len(joined) > 32 else "")),
+            "hotspot_paras": [h["para"] for h in para_ai_candidates[:3]],
+            "reason": f"整窗 AI 节律相似度偏高 ({global_res['ai_risk']}%±{global_res['ci_half_width']}%)；主推手：{drv_str}" + (f"；优先排查段落：{hot_p_str}" if hot_p_str else ""),
+            "fix": f"优先从 {hot_p_str or '高相似度段落'} 入手：{fix_str}。",
             "cog_load": 1.15,
             "familiarity_discounted": False,
         }
@@ -1453,7 +1546,9 @@ def audit_prosody(
         "focus_gain": global_res["focus_gain"],
         "fluency_score": global_res["fluency_score"],
         "ai_risk": global_res["ai_risk"],
+        "ai_similarity": global_res["ai_risk"],
         "ci_half_width": global_res["ci_half_width"],
+        "ai_attribution": ai_attribution,
         "trajectory": trajectory,
         "scale_gate": {
             "mode": scale_mode,
@@ -1492,7 +1587,7 @@ def format_markdown(res: Dict[str, Any], source_label: str = "") -> str:
         f"# 听风 v{res.get('version', __version__)} 声韵审校报告 {badge}" + (f" · `{source_label}`" if source_label else ""),
         f"- **档位**：{res.get('profile_name', res['profile'])} · **G2P**：`{res.get('g2p_backend', 'pypinyin')}` · **体量**：{res['total_hanzi']} 字 / {res['paragraphs_count']} 段（叙述 {tr.get('narration',{}).get('hanzi',0)} 字均 {tr.get('narration',{}).get('avg_len',0)}｜对白 {tr.get('dialogue',{}).get('hanzi',0)} 字均 {tr.get('dialogue',{}).get('avg_len',0)}）",
         f"- **尺度门禁**：{sg.get('note', '')}",
-        f"- **总指标**：顺口度 **{res['fluency_score']}/100** · AI节律感 **{res['ai_risk']}%{ci}** · 篇章波形 `{traj.get('state','short_sample')}` (σ_len={traj.get('len_std',0)}, 极差={traj.get('peak_trough_len_delta',0)}) · 句尾惊异差 ΔS={res.get('focus_gain', 0):+.2f} bits (遥测)",
+        f"- **总指标**：顺口度 **{res['fluency_score']}/100** · AI 节律相似度 **{res['ai_risk']}%{ci}** · 篇章波形 `{traj.get('state','short_sample')}` (σ_len={traj.get('len_std',0)}, 极差={traj.get('peak_trough_len_delta',0)}) · 句尾惊异差 ΔS={res.get('focus_gain', 0):+.2f} bits (中性遥测)",
         f"- **门禁结果**：硬伤 **{res['hard_fail_count']}** 处 · 软提示 **{res['soft_warning_count']}** 处 · 窗口遥测 **{res.get('window_telemetry_count', 0)}** 处",
     ]
     if res["hard_fails"]:

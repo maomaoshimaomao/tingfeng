@@ -2136,13 +2136,20 @@
   function renderAll() {
     const ed = document.getElementById("editorInput");
     const fullText = ed ? ed.value : "";
+    state.textVersion = (state.textVersion || 0) + 1;
     renderParagraphHeatmap(fullText);
 
-    const activeText =
+    const focusedPara =
       state.focusedParaIndex !== null && state.paragraphs[state.focusedParaIndex]
-        ? state.paragraphs[state.focusedParaIndex].text
-        : fullText;
+        ? state.paragraphs[state.focusedParaIndex]
+        : null;
+    const activeText = focusedPara ? focusedPara.text : fullText;
+    const activeBaseOffset = focusedPara
+      ? (typeof focusedPara.start === "number" ? focusedPara.start : Math.max(0, fullText.indexOf(activeText)))
+      : 0;
     const res = analyzeFullText(activeText);
+    res.activeBaseOffset = activeBaseOffset;
+    res.textVersion = state.textVersion;
     state.analysis = res;
     updatePronClearBtn();
     paintAnalysisView(res);
@@ -2213,6 +2220,7 @@
       v5G2pBackend: v5.g2p_backend || "pypinyin",
       v5FocusGain: typeof v5.focus_gain === "number" ? v5.focus_gain : 0,
       v5Trajectory: v5.trajectory || null,
+      v5AiAttribution: v5.ai_attribution || null,
       v5ScaleGate: v5.scale_gate || null,
       v5Tracks: v5.tracks || null,
       v5RepairPrompt: v5.repair_prompt || "",
@@ -2348,7 +2356,15 @@
           tj && tj.valid_paragraphs >= 3
             ? `篇章波形：${tj.state === "flatline" ? "⚠️匀速直线" : "自然起伏"} (段均σ=${tj.len_std}字 · 峰谷差${tj.peak_trough_len_delta}字)`
             : "篇章波形：≥3段激活";
-        ribbon.innerHTML = `<span>📈 ${tjTxt}</span><span>📊 句尾惊异差 ΔS=${fgTxt}</span>`;
+        const attr = res.v5AiAttribution;
+        const drvTxt =
+          attr && attr.top_drivers && attr.top_drivers.length
+            ? `🔍 节律主推手：${attr.top_drivers
+                .slice(0, 2)
+                .map((d) => `${d.label}(${d.contrib_logit >= 0 ? "+" : ""}${d.contrib_logit})`)
+                .join(" · ")}`
+            : "";
+        ribbon.innerHTML = `<span>📈 ${tjTxt}</span>${drvTxt ? `<span>${esc(drvTxt)}</span>` : ""}<span>📊 句尾惊异差 ΔS=${fgTxt}</span>`;
         ribbon.classList.remove("hidden");
       }
     } else {
@@ -2448,8 +2464,11 @@
                   <span class="text-[11px] text-indigo-700 font-medium">✨ 反事实已验算替换：</span>
                   ${it.suggestions
                     .map(
-                      (sg, si) =>
-                        `<button type="button" data-orig="${esc(it.snippet)}" data-rep="${esc(sg.replacement)}" class="apply-cf-btn px-2 py-0.5 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-900 text-[11px] font-medium hover:bg-emerald-100 transition" title="${esc(sg.note)}">${sg.replacement ? `替换为「${esc(sg.replacement)}」` : `删去「${esc(it.snippet)}」`} (${sg.delta_load >= 0 ? "+" : ""}${sg.delta_load})</button>`
+                      (sg) => {
+                        const absStart = (res.activeBaseOffset || 0) + it.start;
+                        const absEnd = (res.activeBaseOffset || 0) + it.end;
+                        return `<button type="button" data-abs-start="${absStart}" data-abs-end="${absEnd}" data-ver="${res.textVersion || state.textVersion || 0}" data-orig="${esc(it.snippet)}" data-rep="${esc(sg.replacement)}" class="apply-cf-btn px-2 py-0.5 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-900 text-[11px] font-medium hover:bg-emerald-100 transition" title="${esc(sg.note)}">${sg.replacement ? `替换为「${esc(sg.replacement)}」` : `删去「${esc(it.snippet)}」`} (${sg.delta_load >= 0 ? "+" : ""}${sg.delta_load})</button>`;
+                      }
                     )
                     .join("")}
                 </div>`
@@ -2463,13 +2482,51 @@
       b.onclick = () => {
         const orig = b.dataset.orig || "";
         const rep = b.dataset.rep || "";
+        const absStart = parseInt(b.dataset.absStart, 10);
+        const absEnd = parseInt(b.dataset.absEnd, 10);
+        const ver = parseInt(b.dataset.ver, 10);
         const ed = document.getElementById("editorInput");
-        if (!ed || !orig) return;
-        if (ed.value.includes(orig)) {
-          ed.value = ed.value.replace(orig, rep);
-          renderAll();
-          showToast(rep ? `已替换：「${orig}」→「${rep}」并重新验算` : `已删去空壳「${orig}」并重新验算`);
+        if (!ed || !orig || Number.isNaN(absStart) || Number.isNaN(absEnd)) return;
+        if (ver !== (state.textVersion || 0)) {
+          showToast("文本已变化，已自动拦截过期替换，请以最新诊断为准");
+          return;
         }
+        const cur = ed.value;
+        if (cur.slice(absStart, absEnd) !== orig) {
+          showToast("目标位置原片段已变动，已阻止误替换");
+          return;
+        }
+        // Final lock-span guard against 《titles》 and custom locked terms
+        let lockedHit = false;
+        for (const m of cur.matchAll(/《[^》\r\n]{2,24}》/g)) {
+          const ms = m.index || 0;
+          const me = ms + m[0].length;
+          if (absStart < me && absEnd > ms) {
+            lockedHit = true;
+            break;
+          }
+        }
+        if (!lockedHit) {
+          for (const term of getLockedTerms()) {
+            if (!term) continue;
+            let pos = cur.indexOf(term);
+            while (pos >= 0) {
+              if (absStart < pos + term.length && absEnd > pos) {
+                lockedHit = true;
+                break;
+              }
+              pos = cur.indexOf(term, pos + term.length);
+            }
+            if (lockedHit) break;
+          }
+        }
+        if (lockedHit) {
+          showToast("该片段命中锁定词/《书名》，已拒绝替换");
+          return;
+        }
+        ed.value = cur.slice(0, absStart) + rep + cur.slice(absEnd);
+        renderAll();
+        showToast(rep ? `已按精确位置替换：「${orig}」→「${rep}」并重新验算` : `已按精确位置删去「${orig}」并重新验算`);
       };
     });
 

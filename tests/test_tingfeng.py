@@ -125,22 +125,31 @@ class TestTingFengV6(unittest.TestCase):
         self.assertIn("REGIONAL_ERHUA", codes_cw)
 
     def test_paired_theta_package_validation(self) -> None:
-        # Must reject unpaired theta package
-        bad_pkg = {"paired_protocol": False, "intercept": 0.0, "features": [], "means": [], "stds": [], "betas": []}
-        ok, _ = tg.validate_theta_package(bad_pkg)
-        self.assertFalse(ok)
-        with self.assertRaises(ValueError):
-            tg.audit_prosody("夜风吹过窗棂。", theta_override=bad_pkg)
-
-        # Must accept valid paired_protocol=True package matching exact 12 feature names
         bundle = tg._ensure_bundle()
-        good_pkg = dict(bundle["PROSODIC_LR_MODEL"])
-        good_pkg["paired_protocol"] = True
-        good_pkg["name"] = "Test-Paired-Theta"
+        base = dict(bundle["PROSODIC_LR_MODEL"])
+
+        # Reject unpaired, empty features, zero stds, missing cv_folds, and insufficient delta_auc
+        bad_cases = [
+            {"paired_protocol": False, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 5, "delta_auc": 0.02},
+            {"paired_protocol": True, "intercept": 0.0, "features": [], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 5, "delta_auc": 0.02},
+            {"paired_protocol": True, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": [0.0] * 12, "betas": base["betas"], "cv_folds": 5, "delta_auc": 0.02},
+            {"paired_protocol": True, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 5, "delta_auc": 0.0},
+            {"paired_protocol": True, "intercept": 0.0, "features": base["features"], "means": base["means"], "stds": base["stds"], "betas": base["betas"], "cv_folds": 3, "delta_auc": 0.02},
+        ]
+        for bad_pkg in bad_cases:
+            ok, _ = tg.validate_theta_package(bad_pkg)
+            self.assertFalse(ok)
+            with self.assertRaises(ValueError):
+                tg.audit_prosody("夜风吹过窗棂。", theta_override=bad_pkg)
+
+        # Accept valid paired_protocol=True package with exact 12 features, positive stds, cv_folds>=5, delta_auc>=0.005
+        good_pkg = dict(base)
+        good_pkg.update({"paired_protocol": True, "cv_folds": 5, "delta_auc": 0.012, "name": "Test-Paired-Theta"})
         ok2, _ = tg.validate_theta_package(good_pkg)
         self.assertTrue(ok2)
         r_ok = tg.audit_prosody("夜风吹过窗棂，灯火微微一晃。", theta_override=good_pkg)
         self.assertEqual(r_ok["theta_name"], "Test-Paired-Theta")
+        self.assertGreater(r_ok["ci_half_width"], 0)
 
     def test_counterfactual_verified_suggestions_and_grammar_safety(self) -> None:
         txt = "众人立刻迅速彻底放弃对抗大帝。团队昨天进行了全面分析，不过是权宜之计而已。"
@@ -154,19 +163,45 @@ class TestTingFengV6(unittest.TestCase):
         tail_ok = [x for x in r["soft_warnings"] if x["code"] == "TAIL_FOCUS_WEAK"]
         self.assertTrue(tail_ok and tail_ok[0].get("suggestions"))
 
-        # Must NOT blindly delete head-noun shell "的情况" or strip transitive verb "实现" or split "粗壮而绵长"
-        r_guard = tg.audit_prosody(
-            "这一举措实现了系统优化的目标，随后汇报了项目延期的情况，那膝盖就像被粗壮而绵长的树根给覆盖和缠绕住了。",
+        # P0-1 regression: NEVER blindly strip light verbs (作出/进行/予以) into verbless fragments!
+        p01_sentences = [
+            "他作出了一个艰难的决定。",
+            "专家进行了深入的分析。",
+            "他正在进行的研究还没有结束。",
+            "法院作出了判决。",
+            "警方对现场进行了一次检查。",
+            "他对这个方案作出了明确的回应。",
+        ]
+        for sent in p01_sentences:
+            r_p01 = tg.audit_prosody(sent, profile="novel", suggest_counterfactuals=True)
+            for it in r_p01["hard_fails"] + r_p01["soft_warnings"]:
+                self.assertFalse(it.get("suggestions"), f"Unexpected unsafe suggestion on '{sent}': {it}")
+
+        # P0-4 regression: 《book titles》 and custom locked terms must NEVER emit lexical issues or suggestions
+        r_lock1 = tg.audit_prosody("《作出决定》今年再版了。", profile="novel", suggest_counterfactuals=True)
+        self.assertEqual(r_lock1["hard_fail_count"], 0)
+        self.assertEqual(r_lock1["soft_warning_count"], 0)
+
+        r_lock2 = tg.audit_prosody(
+            "他作出了一个艰难的决定。",
             profile="novel",
+            locked_terms=["作出了一个艰难的决定"],
             suggest_counterfactuals=True,
         )
-        for it in r_guard["hard_fails"] + r_guard["soft_warnings"]:
-            if it["code"] == "TAIL_FOCUS_WEAK" and "情况" in it["snippet"]:
-                self.assertFalse(it.get("suggestions"))
-            if it["code"] == "DE_NOMINAL" and it["snippet"].startswith("实现"):
-                self.assertFalse(it.get("suggestions"))
-            if it["code"] in ("BREATH_LONG", "BREATH_EXTREME") and it.get("suggestions"):
-                self.assertFalse(any("粗壮，而绵长" in s["replacement"] for s in it["suggestions"]))
+        self.assertEqual(r_lock2["hard_fail_count"], 0)
+        self.assertEqual(r_lock2["soft_warning_count"], 0)
+
+    def test_p02_ai_attribution_links_window_warning_to_paragraphs(self) -> None:
+        unit = "我们要持续优化服务流程，不断提升服务质量，切实增强服务意识，全面推动高质量发展。"
+        txt = "\n".join([unit] * 55)
+        r = tg.audit_prosody(txt, profile="novel", suggest_counterfactuals=True)
+        self.assertGreaterEqual(r["ai_similarity"], 62)
+        self.assertTrue(r["ai_attribution"]["top_drivers"])
+        self.assertTrue(r["ai_attribution"]["paragraph_hotspots"])
+        win_warns = [x for x in r["soft_warnings"] if x["code"] == "HIGH_AI_RHYTHM_WINDOW"]
+        self.assertTrue(win_warns)
+        self.assertGreater(win_warns[0]["para"], 0)
+        self.assertTrue(win_warns[0].get("hotspot_paras"))
 
     def test_three_layer_comment_triage_and_timeline(self) -> None:
         # Short comment must be honestly declined as SHORT_UNCERTAIN

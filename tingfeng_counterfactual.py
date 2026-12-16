@@ -82,8 +82,6 @@ TONE_SWAP_SYNONYMS: Dict[str, List[str]] = {
 
 # Only unambiguous 2-char clause-level conjunctions (never single-char 而/但/就/便 which split parallel modifiers)
 PIVOT_COMMA_WORDS = ("于是", "随后", "然而", "可是", "不过", "只是", "但是", "因此", "所以", "并且", "而且", "同时", "接着", "反而")
-# Only pure light-verb shells whose removal preserves a grammatical verb phrase (never strip 实现/完成/展开)
-NOM_STRIP_RE = re.compile(r"^(?:进行|予以|作出)了?(?:一次|一番)?")
 
 
 def _generate_local_candidates(code: str, snippet: str) -> List[Tuple[str, str]]:
@@ -108,9 +106,9 @@ def _generate_local_candidates(code: str, snippet: str) -> List[Tuple[str, str]]
             push(stripped2, "删去弱虚尾词", allow_empty=True)
 
     elif code in ("DE_NOMINAL", "DE_TRANSLATIONESE"):
-        stripped = NOM_STRIP_RE.sub("", snippet)
-        if stripped and stripped != snippet:
-            push(stripped, "剥除形式动词壳")
+        # Grammar-safety gate: never blindly delete light verbs (进行/予以/作出), which destroys predicates
+        # in structures like "作出了一个艰难的决定" / "进行了深入的分析". Diagnostic guidance only.
+        return []
 
     elif code in ("BREATH_EXTREME", "BREATH_LONG") and len(snippet) >= 16:
         mid = len(snippet) // 2
@@ -151,11 +149,20 @@ def attach_suggestions(
         key=lambda x: (0 if x.get("severity") == "hard" else 1, -x.get("cog_load", 1.0)),
     )[:max_issues_to_search]
 
+    lock_cache: Dict[int, List[bool]] = {}
     for it in ordered:
-        para_txt = para_text_map[it["para"]]
+        p_id = it["para"]
+        para_txt = para_text_map[p_id]
         s_idx, e_idx = it["start"], it["end"]
         snippet = para_txt[s_idx:e_idx]
         if not snippet:
+            continue
+
+        # Double-check locked spans (titles 《...》 & custom locked_terms) — zero edit leakage allowed
+        if p_id not in lock_cache:
+            lock_cache[p_id] = tg._build_locked_mask(para_txt, locked_terms)
+        lmask = lock_cache[p_id]
+        if it["code"] not in ("BREATH_EXTREME", "BREATH_LONG") and any(lmask[s_idx:e_idx]):
             continue
 
         raw_cands = _generate_local_candidates(it["code"], snippet)
@@ -169,20 +176,32 @@ def attach_suggestions(
         base_audit = tg.audit_prosody(base_win, profile=profile, locked_terms=locked_terms, scale_mode="beat_only")
         base_hard = base_audit["hard_fail_count"]
         base_load = sum(x.get("cog_load", 1.0) for x in base_audit["hard_fails"] + base_audit["soft_warnings"])
+        base_ai = base_audit["ai_risk"]
+        base_hz = base_audit["total_hanzi"]
 
         verified: List[Dict[str, Any]] = []
         for cand_snip, note in raw_cands:
+            # For BREATH comma insertion, ensure the comma is not inserted inside any locked span
+            if it["code"] in ("BREATH_EXTREME", "BREATH_LONG") and "，" in cand_snip:
+                ins_pos = cand_snip.find("，")
+                if ins_pos > 0 and (s_idx + ins_pos < len(lmask)) and lmask[s_idx + ins_pos - 1] and lmask[s_idx + ins_pos]:
+                    continue
             cand_win = para_txt[w_s:s_idx] + cand_snip + para_txt[e_idx:w_e]
             cand_audit = tg.audit_prosody(cand_win, profile=profile, locked_terms=locked_terms, scale_mode="beat_only")
             cand_hard = cand_audit["hard_fail_count"]
             cand_load = sum(x.get("cog_load", 1.0) for x in cand_audit["hard_fails"] + cand_audit["soft_warnings"])
             delta_load = round(cand_load - base_load, 2)
-            # Strict counterfactual acceptance: zero new hard fails AND strictly lower total cognitive load
-            if cand_hard <= base_hard and (delta_load < -0.05 or cand_hard < base_hard):
+            delta_ai = cand_audit["ai_risk"] - base_ai
+            # Strict multi-gate acceptance:
+            #   1. Zero new hard fails
+            #   2. Strictly lower cognitive load (or strictly fewer hard fails)
+            #   3. On medium+ windows (>=40 Hz), do not spike AI rhythm similarity by > +8 pts
+            if cand_hard <= base_hard and (delta_load < -0.05 or cand_hard < base_hard) and (base_hz < 40 or delta_ai <= 8):
                 verified.append({
                     "replacement": cand_snip,
                     "note": note,
                     "delta_load": delta_load,
+                    "delta_ai": delta_ai,
                     "new_hard_count": cand_hard,
                     "verified": True,
                 })
