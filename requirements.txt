@@ -1,5 +1,9 @@
 aiohttp>=3.9.0
 numpy>=1.24.0
 pypinyin>=0.51.0
-# Optional: enable TTS pause-divergence & acoustic probes in tingfeng_v4_server.py
+# Optional: lightweight pure-NumPy neural Mandarin polyphone G2P (~1.7 MB, no PyTorch)
+# g2pM>=0.1.2.5
+# Optional: ONNX BERT Mandarin G2P (Tier 1 neural G2P)
+# g2pw
+# Optional: enable TTS pause-divergence & acoustic probes in tingfeng_neural.py
 # edge-tts>=6.1.0

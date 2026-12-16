@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained regression tests for TingFeng v5.1 (zero external private corpus required)."""
+"""Self-contained regression tests for TingFeng v6.0 (zero external private corpus required)."""
 from __future__ import annotations
 
 import pathlib
@@ -11,9 +11,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import tingfeng_gate as tg  # noqa: E402
+import tingfeng_triage as tt  # noqa: E402
+import tingfeng_neural as tn  # noqa: E402
 
 
-class TestTingFengV51(unittest.TestCase):
+class TestTingFengCore(unittest.TestCase):
     def test_context_anchored_particles(self) -> None:
         # "拿了解药" keeps aspectual neutral 了 (le0)
         r1 = tg.audit_prosody("他拿了解药。", profile="novel", include_tokens=True)
@@ -43,13 +45,20 @@ class TestTingFengV51(unittest.TestCase):
         self.assertFalse(any(x["code"] == "BREATH_EXTREME" for x in r["hard_fails"]))
         self.assertTrue(any(x["code"] == "BREATH_LONG" and x["track"] == "dialogue" for x in r["soft_warnings"]))
 
-    def test_heterotone_soft_in_novel_hard_in_speech(self) -> None:
-        txt = "这家科技基金投了不少项目。"
-        r_novel = tg.audit_prosody(txt, profile="novel")
-        r_speech = tg.audit_prosody(txt, profile="speech")
+    def test_heterotone_soft_in_novel_hard_in_speech_and_familiarity_discount(self) -> None:
+        # High-surprisal rare collision: soft in silent novel, hard in broadcast speech
+        txt_rare = "古刹废墟间留下奇技羁绊。"
+        r_novel = tg.audit_prosody(txt_rare, profile="novel")
+        r_speech = tg.audit_prosody(txt_rare, profile="speech")
         self.assertEqual(r_novel["hard_fail_count"], 0)
         self.assertTrue(any(x["code"] == "HETEROTONE_ADJ" for x in r_novel["soft_warnings"]))
         self.assertTrue(any(x["code"] == "HETEROTONE_ADJ" for x in r_speech["hard_fails"]))
+
+        # High-familiarity everyday compound ("科技基金"): familiarity-discounted to soft even in speech
+        r_fam = tg.audit_prosody("这家科技基金投了不少项目。", profile="speech")
+        self.assertEqual(r_fam["hard_fail_count"], 0)
+        fam_hits = [x for x in r_fam["soft_warnings"] if x["code"] == "HETEROTONE_ADJ"]
+        self.assertTrue(fam_hits and fam_hits[0]["familiarity_discounted"])
 
     def test_left_branch_modifier_chunked_vs_unchunked(self) -> None:
         # Cleanly chunked by '、' -> no false alarm
@@ -69,6 +78,117 @@ class TestTingFengV51(unittest.TestCase):
         self.assertFalse(short_r["scale_gate"]["window_active"])
         force_r = tg.audit_prosody("夜风吹过窗棂。灯火轻轻晃动。", profile="novel", scale_mode="window_force")
         self.assertTrue(force_r["scale_gate"]["window_active"])
+
+
+class TestTingFengV6(unittest.TestCase):
+    def test_surprisal_familiarity_discount_and_cog_load(self) -> None:
+        # High-familiarity everyday phrase "现实世界" should be discounted relative to rare T4 collision
+        r_fam = tg.audit_prosody("回到现实世界之后，他继续读书。", profile="speech")
+        r_rare = tg.audit_prosody("众人立刻迅速彻底放弃对抗大帝。", profile="speech")
+        self.assertGreater(r_rare["hard_fail_count"], 0)
+        rare_load = r_rare["hard_fails"][0]["cog_load"]
+        self.assertGreater(rare_load, 1.0)
+        self.assertEqual(r_fam["hard_fail_count"], 0)
+
+    def test_focus_prosody_tail_weak_and_gain(self) -> None:
+        r = tg.audit_prosody("我们在复盘整个季度研发进度时，认真讨论了项目延期的情况。", profile="essay")
+        self.assertIn("focus_gain", r)
+        self.assertTrue(any(x["code"] == "TAIL_FOCUS_WEAK" for x in r["soft_warnings"]))
+
+    def test_macro_prosodic_trajectory_flatline_vs_dynamic(self) -> None:
+        # 6 identical-cadence paragraphs -> flatline
+        flat_para = "清晨薄雾慢慢散开，河岸石桥格外安静，远山轮廓渐渐清楚，渡口老船微微晃动。"
+        flat_txt = "\n".join([flat_para] * 6)
+        r_flat = tg.audit_prosody(flat_txt, profile="novel", scale_mode="window_force")
+        self.assertEqual(r_flat["trajectory"]["state"], "flatline")
+        self.assertTrue(any(x["code"] == "MACRO_FLATLINE_TRAJECTORY" for x in r_flat["soft_warnings"]))
+
+        # Varied cadence paragraphs -> dynamic
+        dyn_txt = "\n".join([
+            "门开了。风猛地灌进来，灯晃了一下，灭了。",
+            "院子里那棵老槐树在雨后垂下沉甸甸的湿枝，沿着青石台阶一路滴水，把廊下的旧木凳浸得发暗。",
+            "他停住脚。回头。廊柱后面空空荡荡，只有一只被风吹翻的竹筛滚过天井。",
+            "等到天色彻底沉下去之后，街口卖豆腐的梆子才慢悠悠地敲了三声，听起来像从很远的老城墙外飘过来。",
+            "别动。听见了吗？瓦片响了。",
+        ])
+        r_dyn = tg.audit_prosody(dyn_txt, profile="novel", scale_mode="window_force")
+        self.assertEqual(r_dyn["trajectory"]["state"], "dynamic")
+
+    def test_audiobook_and_cantonese_wu_profiles(self) -> None:
+        r_ab = tg.audit_prosody("破旧木牌砰砰拍破皮包，四十三只石狮子在湿沙上嘶嘶发声。", profile="audiobook")
+        codes_ab = {x["code"] for x in r_ab["hard_fails"] + r_ab["soft_warnings"]}
+        self.assertIn("PLOSIVE_POP_CLUSTER", codes_ab)
+        self.assertIn("FRICATIVE_HISS_CLUSTER", codes_ab)
+
+        r_cw = tg.audit_prosody("这点儿小事儿别往心里去，大家一起聊聊天儿。", profile="cantonese_wu")
+        codes_cw = {x["code"] for x in r_cw["hard_fails"] + r_cw["soft_warnings"]}
+        self.assertIn("REGIONAL_ERHUA", codes_cw)
+
+    def test_paired_theta_package_validation(self) -> None:
+        # Must reject unpaired theta package
+        bad_pkg = {"paired_protocol": False, "intercept": 0.0, "features": [], "means": [], "stds": [], "betas": []}
+        ok, _ = tg.validate_theta_package(bad_pkg)
+        self.assertFalse(ok)
+        with self.assertRaises(ValueError):
+            tg.audit_prosody("夜风吹过窗棂。", theta_override=bad_pkg)
+
+        # Must accept valid paired_protocol=True package matching exact 12 feature names
+        bundle = tg._ensure_bundle()
+        good_pkg = dict(bundle["PROSODIC_LR_MODEL"])
+        good_pkg["paired_protocol"] = True
+        good_pkg["name"] = "Test-Paired-Theta"
+        ok2, _ = tg.validate_theta_package(good_pkg)
+        self.assertTrue(ok2)
+        r_ok = tg.audit_prosody("夜风吹过窗棂，灯火微微一晃。", theta_override=good_pkg)
+        self.assertEqual(r_ok["theta_name"], "Test-Paired-Theta")
+
+    def test_counterfactual_verified_suggestions(self) -> None:
+        txt = "众人立刻迅速彻底放弃对抗大帝。团队昨天进行了全面分析，随后汇总了项目延期的情况。"
+        r = tg.audit_prosody(txt, profile="novel", suggest_counterfactuals=True)
+        t4_issues = [x for x in r["hard_fails"] if x["code"] == "TONE4_HAMMER"]
+        self.assertTrue(t4_issues)
+        self.assertTrue(t4_issues[0].get("suggestions"))
+        self.assertLess(t4_issues[0]["suggestions"][0]["delta_load"], 0)
+        self.assertTrue(t4_issues[0]["suggestions"][0]["verified"])
+
+        tail_issues = [x for x in r["soft_warnings"] if x["code"] == "TAIL_FOCUS_WEAK"]
+        self.assertTrue(tail_issues)
+        self.assertTrue(tail_issues[0].get("suggestions"))
+
+    def test_three_layer_comment_triage_and_timeline(self) -> None:
+        # Short comment must be honestly declined as SHORT_UNCERTAIN
+        r_short = tt.triage_single_comment("确实不错，顶一下楼主。")
+        self.assertEqual(r_short["label"], "SHORT_UNCERTAIN")
+
+        # E-commerce style rigid template comment
+        r_tpl = tt.triage_single_comment(
+            "宝贝收到质量很好，包装严实物流很快，做工精致颜色正宗，性价比高非常满意，"
+            "卖家服务态度热情，下次还会继续回购，真心推荐大家下单，好评必须五星支持。"
+        )
+        self.assertEqual(r_tpl["label"], "TEMPLATE")
+
+        # L2 account timeline catches persona-prompted short bot via cross-post anchor repetition
+        bot_posts = [
+            "银月老猫今天又在窗台发呆，你们打工人还在加班干嘛呢？",
+            "银月老猫刚喝完半碗温奶，这群社畜怎么还不下班干嘛呢？",
+            "银月老猫觉得今晚风挺凉快，各位熬夜党都醒着吗？",
+            "银月老猫蹲在键盘上看着你们敲代码，你们今天摸鱼了吗干嘛呢？",
+            "银月老猫表示这顿罐头还算凑合，大家晚饭吃啥了醒着吗？",
+        ]
+        tl = tt.triage_account_timeline(bot_posts)
+        self.assertEqual(tl["account_verdict"], "LIKELY_AI_OR_PERSONA_BOT")
+        self.assertGreaterEqual(tl["l2_cross_post"]["max_anchor_ratio"], 0.8)
+
+    def test_neural_hybrid_g2p_polyphones(self) -> None:
+        pys, backend = tn.neural_g2p_run("银行行长说这事行不行，音乐令人快乐。")
+        self.assertEqual(len(pys), 18)
+        # 行长 -> hang2 zhang3; 音乐 -> yin1 yue4; 快乐 -> kuai4 le4
+        self.assertTrue(pys[2].startswith("hang"))
+        self.assertTrue(pys[12].startswith("yue"))
+        self.assertTrue(pys[16].startswith("le"))
+        r = tg.audit_prosody("银行行长说这事行不行，音乐令人快乐。", profile="novel", engine="neural")
+        self.assertEqual(r["engine"], "neural")
+        self.assertIn(r["g2p_backend"], ("g2pw-onnx", "hybrid-phrase+g2pm", "pypinyin-fallback"))
 
 
 if __name__ == "__main__":

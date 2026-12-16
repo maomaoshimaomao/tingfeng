@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>听风 v5 · 单源声韵诊断与修改台</title>
+  <title>听风 v6 · 单源声韵诊断与反事实修改台</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://cdn.jsdelivr.net/npm/pinyin-pro@3.18.2/dist/index.js"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
@@ -51,6 +51,9 @@
     .hl-TONAL_MONOTONY { background: rgba(124,58,237,0.12); border-bottom: 2px dotted #7C3AED; }
     .hl-ASSONANCE_IPA_CLUSTER { background: rgba(217,119,6,0.14); border-bottom: 2px wavy #D97706; }
     .hl-MODIFIER_ECHO { background: rgba(180,83,9,0.12); border-bottom: 2px dashed #B45309; }
+    .hl-TAIL_FOCUS_WEAK { background: rgba(100,116,139,0.14); border-bottom: 2px dashed #475569; }
+    .hl-PLOSIVE_POP_CLUSTER { background: rgba(234,88,12,0.14); border-bottom: 2px dotted #EA580C; }
+    .hl-REGIONAL_ERHUA { background: rgba(202,138,4,0.12); border-bottom: 2px dotted #CA8A04; }
 
     /* Diff highlighting */
     .diff-del { background: #FFE4E6; color: #9F1239; text-decoration: line-through; padding: 0 2px; border-radius: 3px; }
@@ -88,8 +91,8 @@
           <i data-lucide="feather" class="w-4 h-4"></i>
         </div>
         <div class="flex items-baseline gap-2.5 flex-wrap">
-          <h1 class="text-base sm:text-lg font-bold text-zinc-900 serif-title">听风 v5</h1>
-          <span class="text-xs text-zinc-500">单源声韵体检 · 结果 → 诊断 → 怎么修</span>
+          <h1 class="text-base sm:text-lg font-bold text-zinc-900 serif-title">听风 v6</h1>
+          <span class="text-xs text-zinc-500">单源声韵体检 · 结果 → 诊断 → 已验算改法</span>
           <span id="lexiconStatusBadge" class="hidden sm:inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
             全量词库就绪
           </span>
@@ -97,10 +100,12 @@
       </div>
 
       <div class="flex items-center gap-2 flex-wrap">
-        <!-- 3 Genre Modes -->
-        <div class="flex items-center bg-white border border-zinc-200 rounded-lg p-0.5">
+        <!-- 5 Genre/Acoustic Modes -->
+        <div class="flex items-center bg-white border border-zinc-200 rounded-lg p-0.5 flex-wrap">
           <button type="button" data-mode="novel" class="mode-btn px-2.5 py-1 text-xs font-medium rounded-md bg-zinc-900 text-white transition">小说/叙事</button>
           <button type="button" data-mode="speech" class="mode-btn px-2.5 py-1 text-xs font-medium rounded-md text-zinc-600 hover:text-zinc-900 transition">口播/演讲</button>
+          <button type="button" data-mode="audiobook" class="mode-btn px-2.5 py-1 text-xs font-medium rounded-md text-zinc-600 hover:text-zinc-900 transition">有声书/配音</button>
+          <button type="button" data-mode="cantonese_wu" class="mode-btn px-2.5 py-1 text-xs font-medium rounded-md text-zinc-600 hover:text-zinc-900 transition">粤/吴语区</button>
           <button type="button" data-mode="essay" class="mode-btn px-2.5 py-1 text-xs font-medium rounded-md text-zinc-600 hover:text-zinc-900 transition">评论/文章</button>
         </div>
 
@@ -129,6 +134,10 @@
           <label class="inline-flex items-center gap-1.5 pt-1 cursor-pointer">
             <input type="checkbox" id="chkSouthernProse" class="rounded accent-zinc-900" />
             <span class="text-zinc-700">南方/港台/雅言保护（不强求京味轻声）</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 pt-0.5 cursor-pointer">
+            <input type="checkbox" id="chkNeuralG2p" class="rounded accent-indigo-700" />
+            <span class="text-indigo-800 font-medium">启用神经混合 G2P 多音字消歧</span>
           </label>
         </div>
 
@@ -302,9 +311,9 @@
           </div>
 
           <!-- One-sentence Plain-Language Verdict -->
-          <div id="verdictSummaryBox" class="rounded-xl bg-[#FAF9F6] border border-zinc-200/80 px-3.5 py-2.5 text-xs text-zinc-800 leading-relaxed">
-            <span class="font-bold text-zinc-900">总评：</span>
-            <span id="verdictSummaryText">等待输入文本…</span>
+          <div id="verdictSummaryBox" class="rounded-xl bg-[#FAF9F6] border border-zinc-200/80 px-3.5 py-2.5 text-xs text-zinc-800 leading-relaxed space-y-1">
+            <div><span class="font-bold text-zinc-900">总评：</span><span id="verdictSummaryText">等待输入文本…</span></div>
+            <div id="trajectoryRibbon" class="hidden text-[11px] text-zinc-600 font-mono flex flex-wrap items-center gap-x-3 gap-y-0.5 pt-1 border-t border-zinc-200/70"></div>
           </div>
         </div>
 
@@ -321,6 +330,9 @@
               </button>
               <button type="button" data-tab="details" class="view-tab px-3 py-1.5 rounded-md text-xs font-semibold text-zinc-600 hover:text-zinc-900 transition">
                 🔬 音调纠音与明细
+              </button>
+              <button type="button" data-tab="triage" class="view-tab px-3 py-1.5 rounded-md text-xs font-semibold text-zinc-600 hover:text-zinc-900 transition">
+                🛡️ 评论三层筛查
               </button>
             </div>
             <div id="filterPills" class="flex flex-wrap items-center gap-1"></div>
@@ -403,6 +415,23 @@
                 </div>
               </div>
             </details>
+          </div>
+
+          <!-- TAB 4: 3-Layer Comment & Timeline Source-Boundary Triage (L0/L1/L2) -->
+          <div id="panelTriage" class="hidden p-4 space-y-3 text-xs">
+            <div class="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 flex flex-wrap items-center justify-between gap-2">
+              <div class="text-indigo-950 leading-relaxed">
+                <strong>三层评论/UGC 边界筛查（L0 韵律三象限 · L1 修辞骨骼 · L2 跨帖复读）</strong><br/>
+                <span class="text-[11px] text-indigo-800">直接将左侧文本按<strong>单条</strong>或<strong>每行一条（账号时间线）</strong>送检；&lt;55字短评诚实拒判，绝不误杀。</span>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button type="button" id="runTriageSingleBtn" class="px-2.5 py-1.5 rounded-lg bg-white border border-indigo-300 text-indigo-900 font-semibold hover:bg-indigo-100 transition">按单条诊断</button>
+                <button type="button" id="runTriageTimelineBtn" class="px-2.5 py-1.5 rounded-lg bg-indigo-700 text-white font-semibold hover:bg-indigo-800 transition">按行(账号时间线)聚合</button>
+              </div>
+            </div>
+            <div id="triageResultBox" class="space-y-2.5 text-zinc-700">
+              <div class="py-8 text-center text-zinc-400">点击上方按钮，即可对左侧文本运行三层来源边界诊断。</div>
+            </div>
           </div>
         </div>
       </section>

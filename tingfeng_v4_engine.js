@@ -27,9 +27,11 @@
   };
 
   const MODE_DEFAULTS = {
-    novel: { breathLimit: 18, tone4Limit: 4, deLimit: 3, checkCliche: false, checkMetronome: true },
-    speech: { breathLimit: 16, tone4Limit: 4, deLimit: 2, checkCliche: false, checkMetronome: true },
-    essay: { breathLimit: 22, tone4Limit: 4, deLimit: 3, checkCliche: false, checkMetronome: true }
+    novel: { breathLimit: 20, tone4Limit: 6, deLimit: 3, checkCliche: false, checkMetronome: true },
+    speech: { breathLimit: 16, tone4Limit: 5, deLimit: 2, checkCliche: false, checkMetronome: true },
+    audiobook: { breathLimit: 16, tone4Limit: 5, deLimit: 2, checkCliche: false, checkMetronome: true },
+    cantonese_wu: { breathLimit: 20, tone4Limit: 6, deLimit: 3, checkCliche: false, checkMetronome: true },
+    essay: { breathLimit: 22, tone4Limit: 6, deLimit: 3, checkCliche: false, checkMetronome: true }
   };
 
   // ===========================================================================
@@ -457,6 +459,33 @@
       short: "修饰词回声",
       cls: "hl-MODIFIER_ECHO",
       pillCls: "bg-orange-50 text-orange-900 border-orange-300"
+    },
+    TAIL_FOCUS_WEAK: {
+      axis: "B",
+      priority: 3,
+      axisTag: "句尾卸力",
+      label: "句尾焦点空壳",
+      short: "句尾空壳",
+      cls: "hl-TAIL_FOCUS_WEAK",
+      pillCls: "bg-slate-100 text-slate-800 border-slate-300"
+    },
+    PLOSIVE_POP_CLUSTER: {
+      axis: "A",
+      priority: 3,
+      axisTag: "棚录声学",
+      label: "棚录爆破音/齿音密集",
+      short: "喷麦/齿音",
+      cls: "hl-PLOSIVE_POP_CLUSTER",
+      pillCls: "bg-orange-50 text-orange-900 border-orange-300"
+    },
+    REGIONAL_ERHUA: {
+      axis: "A",
+      priority: 4,
+      axisTag: "南方语风",
+      label: "北方儿化词提示",
+      short: "儿化提示",
+      cls: "hl-REGIONAL_ERHUA",
+      pillCls: "bg-amber-50 text-amber-800 border-amber-200"
     }
   };
 
@@ -476,7 +505,12 @@
     TONAL_MONOTONY: "TONAL_MONOTONY",
     ASSONANCE_IPA_CLUSTER: "ASSONANCE_IPA_CLUSTER",
     MACRO_LONG_SUFFOCATION: "MACRO_LONG_SUFFOCATION",
+    MACRO_FLATLINE_TRAJECTORY: "METRONOME",
     MODIFIER_ECHO: "MODIFIER_ECHO",
+    TAIL_FOCUS_WEAK: "TAIL_FOCUS_WEAK",
+    PLOSIVE_POP_CLUSTER: "PLOSIVE_POP_CLUSTER",
+    FRICATIVE_HISS_CLUSTER: "PLOSIVE_POP_CLUSTER",
+    REGIONAL_ERHUA: "REGIONAL_ERHUA",
     FINAL_TONE_REP: "FINAL_TONE_REP",
     METRONOME: "METRONOME",
     HIGH_AI_RHYTHM_WINDOW: "UID_FLAT"
@@ -2162,7 +2196,10 @@
           start: Math.max(0, Math.min(baseRes.text.length, sIdx)),
           end: Math.max(0, Math.min(baseRes.text.length, eIdx)),
           snippet: it.snippet || baseRes.text.slice(sIdx, eIdx),
-          phonetics: `${it.track === "dialogue" ? "对白轨" : it.track === "all" ? "整窗" : "叙述轨"} · ${it.code}`,
+          phonetics: `${it.track === "dialogue" ? "对白轨" : it.track === "all" ? "整窗" : "叙述轨"} · 负荷 ${(it.cog_load || 1.0).toFixed(2)}`,
+          cogLoad: typeof it.cog_load === "number" ? it.cog_load : 1.0,
+          familiarityDiscounted: Boolean(it.familiarity_discounted),
+          suggestions: Array.isArray(it.suggestions) ? it.suggestions : [],
           reason: it.reason || "",
           fix: it.fix || ""
         };
@@ -2172,7 +2209,10 @@
     const active = mappedIssues.filter((x) => !x.ignored);
     const merged = Object.assign({}, baseRes, {
       v5Backend: true,
-      v5Version: v5.version || "5.0.0",
+      v5Version: v5.version || "6.0.0",
+      v5G2pBackend: v5.g2p_backend || "pypinyin",
+      v5FocusGain: typeof v5.focus_gain === "number" ? v5.focus_gain : 0,
+      v5Trajectory: v5.trajectory || null,
       v5ScaleGate: v5.scale_gate || null,
       v5Tracks: v5.tracks || null,
       v5RepairPrompt: v5.repair_prompt || "",
@@ -2202,10 +2242,13 @@
     const profMap = {
       novel: state.southernProseProtect ? "xianxia" : "novel",
       speech: "speech",
+      audiobook: "audiobook",
+      cantonese_wu: "cantonese_wu",
       essay: "essay"
     };
+    const useNeural = Boolean(document.getElementById("chkNeuralG2p") && document.getElementById("chkNeuralG2p").checked);
     try {
-      const resp = await fetch("/api/audit-v5", {
+      const resp = await fetch("/api/audit-v6", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2213,6 +2256,8 @@
           profile: profMap[state.mode] || "novel",
           locked_terms: state.lockedTerms || [],
           scale_mode: "auto",
+          engine: useNeural ? "neural" : "fast",
+          suggest: true,
           include_tokens: false
         })
       });
@@ -2223,7 +2268,7 @@
       state.analysis = merged;
       const badge = document.getElementById("lexiconStatusBadge");
       if (badge) {
-        badge.textContent = `v${merged.v5Version} 极简反雕花内核 · 零分词依赖+双轨`;
+        badge.textContent = `v${merged.v5Version} · ${merged.v5G2pBackend} · 熟识度负荷+反事实替换`;
         badge.className = "hidden sm:inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200";
       }
       paintAnalysisView(merged);
@@ -2293,8 +2338,22 @@
       document.getElementById("quickStatLine").textContent =
         `句均 ${res.avgLen.toFixed(1)} 字（叙述${(tr.narration && tr.narration.avg_len) || 0}｜对白${(tr.dialogue && tr.dialogue.avg_len) || 0}） · 最长 ${res.maxLen} 字 · 轻声 ${res.t5RatioPct.toFixed(1)}%`;
       document.getElementById("verdictSummaryText").textContent =
-        `${hardN === 0 ? "✅ 无局部生理硬伤。" : `❌ 检出 ${hardN} 处硬伤（优先处理），${softN} 处可选打磨。`}${sg.note ? ` ${sg.note}` : ""}`;
+        `${hardN === 0 ? "✅ 无局部生理硬伤。" : `❌ 检出 ${hardN} 处硬伤（按认知负荷优先排序），${softN} 处可选打磨。`}${sg.note ? ` ${sg.note}` : ""}`;
+      const ribbon = document.getElementById("trajectoryRibbon");
+      if (ribbon) {
+        const tj = res.v5Trajectory;
+        const fg = typeof res.v5FocusGain === "number" ? res.v5FocusGain : 0;
+        const fgTxt = fg >= 0 ? `+${fg.toFixed(2)} bits (句尾有劲)` : `${fg.toFixed(2)} bits (句尾偏平)`;
+        const tjTxt =
+          tj && tj.valid_paragraphs >= 3
+            ? `篇章波形：${tj.state === "flatline" ? "⚠️匀速直线" : "自然起伏"} (段均σ=${tj.len_std}字 · 峰谷差${tj.peak_trough_len_delta}字)`
+            : "篇章波形：≥3段激活";
+        ribbon.innerHTML = `<span>🎯 句尾焦点增益 ΔS=${fgTxt}</span><span>📈 ${tjTxt}</span>`;
+        ribbon.classList.remove("hidden");
+      }
     } else {
+      const ribbon = document.getElementById("trajectoryRibbon");
+      if (ribbon) ribbon.classList.add("hidden");
       document.getElementById("issueCountBadge").textContent = String(res.activeIssues.length);
       document.getElementById("quickStatLine").textContent = `句均 ${res.avgLen.toFixed(1)} 字 · 最长 ${res.maxLen} 字 · 轻声 ${res.t5RatioPct.toFixed(1)}%`;
       document.getElementById("verdictSummaryText").textContent = buildPlainVerdict(res);
@@ -2383,9 +2442,36 @@
           </div>
           <p class="text-xs text-zinc-600"><span class="font-medium text-zinc-500">诊断：</span>${esc(it.reason)} <span class="font-mono text-[11px] text-zinc-400">(${esc(it.phonetics)})</span></p>
           <p class="text-xs text-emerald-800 font-semibold">👉 怎么修：${esc(it.fix)}</p>
+          ${
+            it.suggestions && it.suggestions.length
+              ? `<div class="flex flex-wrap items-center gap-1.5 pt-1">
+                  <span class="text-[11px] text-indigo-700 font-medium">✨ 反事实已验算替换：</span>
+                  ${it.suggestions
+                    .map(
+                      (sg, si) =>
+                        `<button type="button" data-orig="${esc(it.snippet)}" data-rep="${esc(sg.replacement)}" class="apply-cf-btn px-2 py-0.5 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-900 text-[11px] font-medium hover:bg-emerald-100 transition" title="${esc(sg.note)}">${sg.replacement ? `替换为「${esc(sg.replacement)}」` : `删去「${esc(it.snippet)}」`} (${sg.delta_load >= 0 ? "+" : ""}${sg.delta_load})</button>`
+                    )
+                    .join("")}
+                </div>`
+              : ""
+          }
         </div>`;
       })
       .join("");
+
+    box.querySelectorAll(".apply-cf-btn").forEach((b) => {
+      b.onclick = () => {
+        const orig = b.dataset.orig || "";
+        const rep = b.dataset.rep || "";
+        const ed = document.getElementById("editorInput");
+        if (!ed || !orig) return;
+        if (ed.value.includes(orig)) {
+          ed.value = ed.value.replace(orig, rep);
+          renderAll();
+          showToast(rep ? `已替换：「${orig}」→「${rep}」并重新验算` : `已删去空壳「${orig}」并重新验算`);
+        }
+      };
+    });
 
     box.querySelectorAll(".ig-list-btn").forEach((b) => {
       b.onclick = () => {
@@ -2567,8 +2653,9 @@
           ? "view-tab px-3 py-1.5 rounded-md text-xs font-semibold bg-white text-zinc-900 shadow-2xs transition"
           : "view-tab px-3 py-1.5 rounded-md text-xs font-semibold text-zinc-600 hover:text-zinc-900 transition";
     });
-    ["action", "highlight", "details"].forEach((k) => {
-      document.getElementById("panel" + k.charAt(0).toUpperCase() + k.slice(1)).classList.toggle("hidden", k !== t);
+    ["action", "highlight", "details", "triage"].forEach((k) => {
+      const pel = document.getElementById("panel" + k.charAt(0).toUpperCase() + k.slice(1));
+      if (pel) pel.classList.toggle("hidden", k !== t);
     });
   }
 
@@ -2746,6 +2833,65 @@
       state.southernProseProtect = e.target.checked;
       renderAll();
     };
+    const chkNeural = document.getElementById("chkNeuralG2p");
+    if (chkNeural) {
+      chkNeural.onchange = () => renderAll();
+    }
+    const runTriage = async (mode) => {
+      const box = document.getElementById("triageResultBox");
+      const edEl = document.getElementById("editorInput");
+      const txt = edEl ? edEl.value.trim() : "";
+      if (!txt) return showToast("请先在左侧输入一条或多行评论");
+      if (box) box.innerHTML = `<div class="py-6 text-center text-zinc-400">正在运行三层来源边界诊断…</div>`;
+      try {
+        const resp = await fetch("/api/triage-comments", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: txt, mode })
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "接口异常");
+        if (data.account_verdict) {
+          const sigHtml = (data.signals || []).length
+            ? data.signals.map((s) => `<li class="text-rose-800">• ${esc(s)}</li>`).join("")
+            : `<li class="text-emerald-800">• 未发现高频模板或跨帖人设锚词异常复读。</li>`;
+          const rows = (data.items || [])
+            .map(
+              (x, idx) =>
+                `<div class="rounded-lg border border-zinc-200 bg-[#FAF9F6] p-2.5 flex items-center justify-between gap-2 flex-wrap">
+                  <span class="font-mono text-[11px] font-bold px-1.5 py-0.5 rounded bg-zinc-200 text-zinc-900">#${idx + 1} ${esc(x.label)}</span>
+                  <span class="text-[11px] text-zinc-600 flex-1">${esc(x.reason)}</span>
+                </div>`
+            )
+            .join("");
+          box.innerHTML = `
+            <div class="rounded-xl border border-zinc-200 bg-white p-3.5 space-y-2">
+              <div class="flex items-center justify-between flex-wrap gap-2">
+                <span class="font-bold text-sm text-zinc-900">账号时间线综合研判：${esc(data.account_verdict)}</span>
+                <span class="font-mono text-[11px] text-zinc-500">共 ${data.post_count} 条 · 最高跨帖锚词复读 ${(data.l2_cross_post.max_anchor_ratio * 100).toFixed(0)}%</span>
+              </div>
+              <ul class="space-y-1 text-xs">${sigHtml}</ul>
+            </div>
+            <div class="space-y-1.5 max-h-[420px] overflow-y-auto">${rows}</div>`;
+        } else {
+          box.innerHTML = `
+            <div class="rounded-xl border border-zinc-200 bg-white p-4 space-y-2">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <span class="font-bold text-sm text-zinc-900">判定标签：${esc(data.label)}</span>
+                <span class="text-[11px] font-mono text-zinc-500">置信度：${esc(data.confidence)} · ${data.hanzi} 字</span>
+              </div>
+              <p class="text-zinc-700">${esc(data.reason)}</p>
+              <p class="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">边界说明：${esc(data.boundary_note)}</p>
+            </div>`;
+        }
+      } catch (err) {
+        if (box) box.innerHTML = `<div class="py-6 text-center text-rose-600">三层筛查仅在本地 Python 服务端 (http://127.0.0.1:8765/) 模式下可用。</div>`;
+      }
+    };
+    const btnTS = document.getElementById("runTriageSingleBtn");
+    const btnTT = document.getElementById("runTriageTimelineBtn");
+    if (btnTS) btnTS.onclick = () => runTriage("single");
+    if (btnTT) btnTT.onclick = () => runTriage("timeline");
     document.getElementById("lockedTermsInput").oninput = (e) => {
       state.lockedTerms = e.target.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
       renderAll();
@@ -2818,12 +2964,12 @@
     document.getElementById("copyFixPromptBtn").onclick = () => {
       if (!state.analysis || !state.analysis.totalHanzi) return showToast("请先输入待检文本");
       const txt = (state.analysis.v5Backend && state.analysis.v5RepairPrompt) || buildSinglePolishPrompt(state.analysis, defaultProfileForMode());
-      copyTextSafe(txt, "已复制给 AI 的 v5 精准修改指令，直接发给任意大模型即可");
+      copyTextSafe(txt, "已复制给 AI 的 v6 精准修改指令，直接发给任意大模型即可");
     };
     document.getElementById("copyReportBtn").onclick = () => {
       if (!state.analysis || !state.analysis.totalHanzi) return showToast("请先输入待检文本");
       const txt = (state.analysis.v5Backend && state.analysis.v5MarkdownReport) || buildMarkdownReport(state.analysis);
-      copyTextSafe(txt, "已复制 v5 修改清单");
+      copyTextSafe(txt, "已复制 v6 修改清单");
     };
 
     // Paragraph focus buttons

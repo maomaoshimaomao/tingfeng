@@ -75,6 +75,20 @@ except Exception:
     tg = None
     HAS_V5_GATE = False
 
+try:
+    import tingfeng_triage as tt  # type: ignore
+    HAS_TRIAGE = True
+except Exception:
+    tt = None
+    HAS_TRIAGE = False
+
+try:
+    import tingfeng_neural as tn  # type: ignore
+    HAS_NEURAL = True
+except Exception:
+    tn = None
+    HAS_NEURAL = False
+
 HANZI_RE = re.compile(r"[\u4e00-\u9fa5]")
 FUNC_CHARS = set("的了着过在从把被向对与和及或而但又也都很更最太只已正刚将能会可要让给为以于之其这那你我他她它")
 LEFT_BRANCH_SUFFIXES = set("者馆法品感度率员家师生手方界层面点线区群潮热风化性式型级版端侧稿体舞水室店局院场派")
@@ -796,7 +810,7 @@ async def handle_validate_theta(request: web.Request) -> web.Response:
 
 async def handle_audit_v5(request: web.Request) -> web.Response:
     if not HAS_V5_GATE or tg is None:
-        return web.json_response({"error": "tingfeng_gate v5.0 未就绪"}, status=503)
+        return web.json_response({"error": "tingfeng_gate v6.0 未就绪"}, status=503)
     try:
         payload = await request.json()
         text = str(payload.get("text", ""))
@@ -813,7 +827,14 @@ async def handle_audit_v5(request: web.Request) -> web.Response:
         scale_mode = str(payload.get("scale_mode", "auto"))
         if scale_mode not in ("auto", "beat_only", "window_force"):
             scale_mode = "auto"
+        engine = str(payload.get("engine", "fast"))
+        if engine not in ("fast", "neural"):
+            engine = "fast"
+        suggest = bool(payload.get("suggest", True))
         include_tokens = bool(payload.get("include_tokens", False))
+        theta_override = payload.get("theta_override")
+        if theta_override is not None and not isinstance(theta_override, dict):
+            theta_override = None
         loop = asyncio.get_running_loop()
         res = await loop.run_in_executor(
             None,
@@ -823,10 +844,45 @@ async def handle_audit_v5(request: web.Request) -> web.Response:
                 locked_terms=locked_terms,
                 scale_mode=scale_mode,
                 include_tokens=include_tokens,
+                engine=engine,
+                theta_override=theta_override,
+                suggest_counterfactuals=suggest,
             ),
         )
         res["repair_prompt"] = tg.format_repair_prompt(res)
         res["markdown_report"] = tg.format_markdown(res, source_label="web-ui")
+        return web.json_response(res)
+    except Exception as exc:
+        return web.json_response({"error": str(exc)}, status=500)
+
+
+async def handle_triage_comments(request: web.Request) -> web.Response:
+    if not HAS_TRIAGE or tt is None:
+        return web.json_response({"error": "tingfeng_triage 未就绪"}, status=503)
+    try:
+        payload = await request.json()
+        mode = str(payload.get("mode", "timeline"))
+        text = str(payload.get("text", "")).strip()
+        posts = payload.get("posts")
+        loop = asyncio.get_running_loop()
+        if mode == "single" or (not posts and "\n" not in text):
+            res = await loop.run_in_executor(None, lambda: tt.triage_single_comment(text))
+        else:
+            plist = posts if isinstance(posts, list) else [ln.strip() for ln in text.splitlines() if ln.strip()]
+            res = await loop.run_in_executor(None, lambda: tt.triage_account_timeline([str(x) for x in plist]))
+        return web.json_response(res)
+    except Exception as exc:
+        return web.json_response({"error": str(exc)}, status=500)
+
+
+async def handle_acoustic_pause(request: web.Request) -> web.Response:
+    if not HAS_NEURAL or tn is None:
+        return web.json_response({"error": "tingfeng_neural 未就绪"}, status=503)
+    try:
+        payload = await request.json()
+        text = str(payload.get("text", "")).strip()
+        voice = str(payload.get("voice", "zh-CN-XiaoxiaoNeural"))
+        res = await tn.probe_acoustic_pause_alignment(text, voice=voice)
         return web.json_response(res)
     except Exception as exc:
         return web.json_response({"error": str(exc)}, status=500)
@@ -844,6 +900,9 @@ def create_app() -> web.Application:
     app.router.add_get("/", handle_index)
     app.router.add_get("/health", handle_health)
     app.router.add_post("/api/audit-v5", handle_audit_v5)
+    app.router.add_post("/api/audit-v6", handle_audit_v5)
+    app.router.add_post("/api/triage-comments", handle_triage_comments)
+    app.router.add_post("/api/acoustic-pause", handle_acoustic_pause)
     app.router.add_post("/api/syntax-probe", handle_syntax_probe)
     app.router.add_post("/api/tts-pause-divergence", handle_tts_pause_divergence)
     app.router.add_post("/api/dtw-residual", handle_dtw_residual)
